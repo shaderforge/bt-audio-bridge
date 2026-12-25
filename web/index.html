@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>bt-audio-bridge</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="ws-dot" title="WebSocket Status"></span>
+      <h1>bt-audio-bridge</h1>
+    </div>
+    <span class="badge" id="state-badge">LADE...</span>
+  </header>
+
+  <main class="grid">
+    <!-- First-Run Onboarding Banner -->
+    <section class="card full setup-banner" id="setup-banner" hidden>
+      <div>
+        <h2>Willkommen! Noch keine Soundbar ausgewählt</h2>
+        <p class="muted">Du brauchst keine MAC-Adresse abzutippen: Versetze deine Teufel Soundbar in den Pairing-Modus, starte den Bluetooth-Scan und klicke unten auf <strong>Auswählen &amp; Koppeln</strong>.</p>
+      </div>
+      <button class="btn primary" id="btn-setup-scan">Jetzt nach Soundbar scannen</button>
+    </section>
+
+    <!-- Status & Quick Controls -->
+    <section class="card">
+      <h2>Soundbar Status</h2>
+      <div class="kv-grid">
+        <div class="kv"><span>Gerät</span><strong id="dev-name">–</strong></div>
+        <div class="kv"><span>MAC</span><code id="dev-mac">–</code></div>
+        <div class="kv"><span>Signal (RSSI)</span><strong id="dev-rssi">–</strong></div>
+        <div class="kv"><span>Bluetooth-Codec</span><strong id="dev-codec">–</strong></div>
+        <div class="kv"><span>Audio-Sink</span><code id="sink-name">–</code></div>
+        <div class="kv"><span>Aktive Quellen</span><strong id="active-sources">Keine</strong></div>
+        <div class="kv"><span>Auto-Disconnect</span><strong id="idle-countdown">–</strong></div>
+        <div class="kv"><span>Nachtmodus</span><strong id="quiet-status">Aus</strong></div>
+      </div>
+
+      <div class="track-box" id="track-box" hidden>
+        <span class="muted">Letzter Titel</span>
+        <strong id="track-text"></strong>
+      </div>
+
+      <div class="error-box" id="error-box" hidden></div>
+
+      <div class="actions">
+        <button class="btn primary" id="btn-connect">Verbinden</button>
+        <button class="btn" id="btn-disconnect">Trennen</button>
+        <button class="btn warn" id="btn-lock">TV-Lock aktivieren</button>
+        <button class="btn" id="btn-quiet">Nachtmodus umschalten</button>
+        <button class="btn" id="btn-chime">Test-Chime</button>
+      </div>
+
+      <div class="slider-row">
+        <label for="volume-slider">Lautstärke: <strong id="volume-val">–</strong></label>
+        <input type="range" id="volume-slider" min="0" max="100" value="35">
+      </div>
+    </section>
+
+    <!-- HTTP / TTS Audio Test -->
+    <section class="card">
+      <h2>Audio / Durchsage abspielen</h2>
+      <p class="muted">Spielt eine Audio-URL (MP3/WAV/OGG) on-demand ab und duckt laufende Musik automatisch herunter.</p>
+      <form id="play-form" class="stack">
+        <input type="url" id="play-url" placeholder="https://example.com/chime.mp3" required>
+        <label class="checkbox">
+          <input type="checkbox" id="play-duck" checked>
+          Laufende Musik während der Wiedergabe ducken
+        </label>
+        <button type="submit" class="btn primary">Abspielen</button>
+      </form>
+      <div class="status-msg" id="play-msg"></div>
+    </section>
+
+    <!-- Bluetooth Scan & Select Wizard -->
+    <section class="card full" id="bt-wizard">
+      <div class="card-header">
+        <h2>Bluetooth Scan &amp; Select</h2>
+        <div class="actions inline">
+          <button class="btn primary" id="btn-scan-start">Scan starten</button>
+          <button class="btn" id="btn-scan-stop">Scan stoppen</button>
+          <button class="btn" id="btn-refresh-devs">Aktualisieren</button>
+        </div>
+      </div>
+      <p class="muted">Versetze deine Soundbar in den Pairing-Modus, starte den Scan und klicke auf <strong>Auswählen &amp; Koppeln</strong> – die MAC wird automatisch gespeichert.</p>
+      <div class="status-msg" id="bt-msg"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>MAC</th>
+              <th>RSSI</th>
+              <th>Status</th>
+              <th>Aktion</th>
+            </tr>
+          </thead>
+          <tbody id="bt-devices-body">
+            <tr><td colspan="5" class="muted">Noch keine Geräte geladen.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

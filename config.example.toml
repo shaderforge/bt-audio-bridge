@@ -1,0 +1,77 @@
+# bt-audio-bridge Konfiguration (Phase 3 - Vollversion)
+
+[server]
+# Adresse für HTTP-API, Web-UI, WebSocket und interne Hook-Events
+bind = "0.0.0.0:8080"
+# Beschreibbares Verzeichnis für die im Web-UI gewählte Soundbar (device.json)
+state_dir = "/var/lib/bt-audio-bridge"
+
+[bluetooth]
+# Name des Bluetooth-Adapters auf dem Host (meist hci0)
+adapter = "hci0"
+# Optional! Kann leer/auskommentiert bleiben – einfach im Web-UI (http://<SERVER>:8080)
+# auf "Scan starten" -> "Auswählen & Koppeln" klicken.
+# device_mac = "AA:BB:CC:DD:EE:FF"
+# Timeout für einen einzelnen BlueZ Connect()-Aufruf in Sekunden
+connect_timeout_secs = 15
+# Wartezeiten (Sekunden) zwischen erneuten Verbindungsversuchen bei Fehler
+retry_backoffs_secs = [2, 5, 10]
+# Wartezeit (Millisekunden) nach erfolgreichem Connect, bis die Soundbar
+# aufgewacht ist und zuverlässig Ton ausgibt (Teufel-typisch: 1500-3000 ms)
+wake_settle_ms = 2500
+
+# Optionaler Wake-Webhook für Soundbars im Deep-Standby (z. B. Home-Assistant IR/Smart-Plug)
+# [bluetooth.wake_webhook]
+# url = "http://homeassistant.local:8123/api/webhook/wake_teufel"
+# bearer_token = ""
+# delay_after_ms = 3000
+
+[behavior]
+# Nach wie vielen Sekunden Inaktivität (Pause/Stop) die Bluetooth-Verbindung
+# wieder getrennt wird, um die Soundbar für TV/Handy freizugeben
+idle_timeout_secs = 300
+# Bereits beim Auswählen der Soundbar in Spotify (session_connected) verbinden
+prewarm_on_session_connect = true
+# Nach jedem Connect sicherstellen, dass das A2DP-Profil (statt HFP/Headset) aktiv ist
+enforce_a2dp_profile = true
+# Optionale Start-Lautstärke beim Verbinden in Prozent (100 = 0 dB Line-Level;
+# Lautstärke dann bequem über Spotify/AirPlay/Soundbar regeln)
+default_volume_percent = 100
+# Lautstärke (Prozent), auf die laufende Musik während einer TTS-/Alert-Durchsage abgesenkt wird
+duck_volume_percent = 20
+# Stille-Vorlauf (Millisekunden) vor kurzen HTTP/TTS-Clips
+tts_wake_padding_ms = 700
+
+[quiet_hours]
+# Nachtmodus: begrenzt die maximale Lautstärke im angegebenen Zeitfenster automatisch
+enabled = true
+start = "22:00"
+end = "07:00"
+max_volume_percent = 35
+
+[audio]
+# Wie lange nach BlueZ Connect gewartet wird, bis PipeWire/PulseAudio den Sink anlegt
+sink_wait_timeout_secs = 10
+sink_prefix = "bluez_output."
+# Automatischer PipeWire/PulseAudio Stream-Monitor (erkennt z. B. snapclient ohne Hooks)
+stream_monitor_enabled = true
+stream_monitor_interval_ms = 1000
+watched_stream_clients = ["librespot", "shairport", "snapclient"]
+
+[watchdog]
+# Erkennt eingefrorene PipeWire-Sinks ("Stuck Sink") und resettet bei Bedarf den BT-Adapter
+enabled = true
+interval_secs = 30
+adapter_reset_after_failures = 3
+
+[mqtt]
+# Home Assistant MQTT Auto-Discovery (auf true setzen, sobald dein MQTT-Broker bereit ist)
+enabled = false
+host = "127.0.0.1"
+port = 1883
+# username = "mqtt_user"
+# password = "mqtt_password"
+client_id = "bt-audio-bridge"
+topic_prefix = "bt_audio_bridge"
+discovery_prefix = "homeassistant"
+device_name = "Teufel Soundbar Bridge"

@@ -1,0 +1,110 @@
+# Hybrid Docker Compose Stack (Phase 2):
+# - Host runs BlueZ + headless PipeWire/WirePlumber + Avahi (via host-setup/setup-host.sh)
+# - Docker runs bt-audio-bridge (with Web-UI), librespot (Spotify Connect),
+#   shairport-sync (AirPlay 2), and optional snapclient (Multi-Room via --profile multiroom).
+#
+# Set BLUETOOTH_GID in .env to match your host's `bluetooth` group ID.
+
+services:
+  bt-audio-bridge:
+    build: .
+    container_name: bt-audio-bridge
+    restart: unless-stopped
+    network_mode: host
+    user: "${AUDIO_UID:-1050}:${AUDIO_GID:-1050}"
+    group_add:
+      - "${BLUETOOTH_GID:-112}"
+    environment:
+      - RUST_LOG=bt_audio_bridge=info
+      - BT_BRIDGE_CONFIG=/etc/bt-audio-bridge/config.toml
+      - PULSE_SERVER=unix:/run/audio/pulse/native
+      - DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
+    volumes:
+      - ./config.toml:/etc/bt-audio-bridge/config.toml:ro
+      - ./data/bridge-state:/var/lib/bt-audio-bridge
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - /run/user/${AUDIO_UID:-1050}/pulse:/run/audio/pulse
+
+  librespot:
+    build:
+      context: .
+      dockerfile: Dockerfile.librespot
+    container_name: bt-librespot
+    profiles: ["librespot"]
+    restart: unless-stopped
+    network_mode: host
+    user: "${AUDIO_UID:-1050}:${AUDIO_GID:-1050}"
+    environment:
+      - PULSE_SERVER=unix:/run/audio/pulse/native
+      - BT_BRIDGE_URL=http://127.0.0.1:8080/internal/event
+      - BT_EVENT_SOURCE=librespot
+    volumes:
+      - /run/user/${AUDIO_UID:-1050}/pulse:/run/audio/pulse
+      - ./hooks/notify-bridge.sh:/usr/local/bin/notify-bridge.sh:ro
+      - ./data/librespot-cache:/var/cache/librespot
+    command:
+      - --name=Teufel Soundbar
+      - --backend=pulseaudio
+      - --bitrate=320
+      - --enable-volume-normalisation
+      - --cache=/var/cache/librespot
+      - --onevent=/usr/local/bin/notify-bridge.sh
+    depends_on:
+      - bt-audio-bridge
+
+  shairport-sync:
+    image: mikebrady/shairport-sync:latest
+    container_name: bt-shairport-sync
+    restart: unless-stopped
+    network_mode: host
+    user: "${AUDIO_UID:-1050}:${AUDIO_GID:-1050}"
+    entrypoint: ["/usr/local/bin/shairport-sync", "-c", "/etc/shairport-sync.conf"]
+    environment:
+      - XDG_RUNTIME_DIR=/run/audio
+      - PIPEWIRE_RUNTIME_DIR=/run/audio
+      - PULSE_SERVER=unix:/run/audio/pulse/native
+      - BT_BRIDGE_URL=http://127.0.0.1:8080/internal/event
+      - BT_EVENT_SOURCE=shairport-sync
+    volumes:
+      - /run/user/${AUDIO_UID:-1050}/pipewire-0:/run/audio/pipewire-0
+      - /run/user/${AUDIO_UID:-1050}/pulse:/run/audio/pulse
+      - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
+      - /run/avahi-daemon/socket:/run/avahi-daemon/socket
+      - ./shairport-sync.conf:/etc/shairport-sync.conf:ro
+      - ./hooks/notify-bridge.sh:/usr/local/bin/notify-bridge.sh:ro
+    depends_on:
+      - bt-audio-bridge
+
+  snapclient:
+    image: ghcr.io/badaix/snapclient:latest
+    container_name: bt-snapclient
+    profiles: ["multiroom"]
+    restart: unless-stopped
+    network_mode: host
+    user: "${AUDIO_UID:-1050}:${AUDIO_GID:-1050}"
+    environment:
+      - PULSE_SERVER=unix:/run/audio/pulse/native
+    volumes:
+      - /run/user/${AUDIO_UID:-1050}/pulse:/run/audio/pulse
+    command:
+      - --host=${SNAPSERVER_HOST:-127.0.0.1}
+      - --player=pulse
+    depends_on:
+      - bt-audio-bridge
+
+  music-assistant:
+    image: ghcr.io/music-assistant/server:latest
+    container_name: bt-music-assistant
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - SYS_ADMIN
+      - DAC_READ_SEARCH
+    security_opt:
+      - apparmor:unconfined
+    environment:
+      - LOG_LEVEL=info
+    volumes:
+      - ./data/music-assistant:/data
+    depends_on:
+      - shairport-sync

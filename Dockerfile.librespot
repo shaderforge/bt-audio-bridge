@@ -1,0 +1,22 @@
+# Multi-stage Dockerfile for librespot (with PulseAudio backend + curl for event hooks)
+FROM rust:1-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libpulse-dev \
+    libasound2-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN cargo install librespot --locked --no-default-features --features "pulseaudio-backend,with-libmdns,rustls-tls-webpki-roots"
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libpulse0 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/cargo/bin/librespot /usr/local/bin/librespot
+
+ENTRYPOINT ["/usr/local/bin/librespot"]

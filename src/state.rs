@@ -1,0 +1,1188 @@
+use std::collections::HashSet;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::{Instant, Sleep};
+use tracing::{debug, error, info, warn};
+
+use crate::audio::{AudioBackend, SinkInfo};
+use crate::bluez::{BluezConnectionEvent, BluezController, DeviceInfo};
+use crate::config::{Config, WakeWebhookConfig};
+use crate::quiet_hours;
+use crate::wake::trigger_wake_webhook;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BridgeState {
+    Unconfigured,
+    Disconnected,
+    Connecting,
+    Connected,
+    IdleWait,
+    ErrorBackoff,
+    Locked,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SourceEvent {
+    pub source: String,
+    pub event: String,
+    #[serde(default)]
+    pub track_id: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackMetadata {
+    pub source: String,
+    pub track_id: Option<String>,
+    pub artist: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusSnapshot {
+    pub state: BridgeState,
+    pub locked: bool,
+    pub quiet_hours_active: bool,
+    pub quiet_hours_override: Option<bool>,
+    pub effective_max_volume: u8,
+    pub active_sources: Vec<String>,
+    pub active_sink: Option<SinkInfo>,
+    pub active_codec: Option<String>,
+    pub volume_percent: Option<u8>,
+    pub device: DeviceInfo,
+    pub last_track: Option<TrackMetadata>,
+    pub last_error: Option<String>,
+    pub retry_attempt: usize,
+    pub consecutive_failures: usize,
+    pub idle_remaining_secs: Option<u64>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+enum BridgeCommand {
+    SourceEvent(SourceEvent),
+    BluezEvent(BluezConnectionEvent),
+    ManualConnect,
+    ManualDisconnect,
+    SetLock(bool),
+    SetQuietHoursOverride(Option<bool>),
+    SelectDevice {
+        mac: String,
+        auto_connect: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SetVolume {
+        percent: u8,
+        reply: oneshot::Sender<Result<u8, String>>,
+    },
+    EnsureConnectedSink {
+        reply: oneshot::Sender<Result<SinkInfo, String>>,
+    },
+    ConnectAttemptFinished {
+        attempt_id: u64,
+        result: Result<(SinkInfo, Option<String>), String>,
+    },
+    GetStatus(oneshot::Sender<StatusSnapshot>),
+}
+
+#[derive(Clone)]
+pub struct BridgeHandle {
+    tx: mpsc::Sender<BridgeCommand>,
+    status_tx: broadcast::Sender<StatusSnapshot>,
+}
+
+impl BridgeHandle {
+    pub async fn send_event(&self, event: SourceEvent) {
+        let _ = self.tx.send(BridgeCommand::SourceEvent(event)).await;
+    }
+
+    pub async fn notify_bluez_event(&self, event: BluezConnectionEvent) {
+        let _ = self.tx.send(BridgeCommand::BluezEvent(event)).await;
+    }
+
+    pub async fn manual_connect(&self) {
+        let _ = self.tx.send(BridgeCommand::ManualConnect).await;
+    }
+
+    pub async fn manual_disconnect(&self) {
+        let _ = self.tx.send(BridgeCommand::ManualDisconnect).await;
+    }
+
+    pub async fn set_lock(&self, locked: bool) {
+        let _ = self.tx.send(BridgeCommand::SetLock(locked)).await;
+    }
+
+    pub async fn set_quiet_hours_override(&self, forced: Option<bool>) {
+        let _ = self
+            .tx
+            .send(BridgeCommand::SetQuietHoursOverride(forced))
+            .await;
+    }
+
+    /// Pairs, trusts, persists, and selects a Bluetooth speaker as the active target at runtime.
+    pub async fn select_device(&self, mac: String, auto_connect: bool) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::SelectDevice {
+                mac,
+                auto_connect,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
+    }
+
+    /// Sets volume (clamped by Quiet Hours if active) and returns the applied percentage.
+    pub async fn set_volume(&self, percent: u8) -> Result<u8, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::SetVolume {
+                percent: percent.min(100),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
+    }
+
+    /// Ensures the soundbar is connected and returns its active PipeWire/Pulse sink.
+    pub async fn ensure_connected_sink(&self) -> Result<SinkInfo, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::EnsureConnectedSink { reply: reply_tx })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
+    }
+
+    pub async fn status(&self) -> Option<StatusSnapshot> {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(BridgeCommand::GetStatus(tx)).await.is_err() {
+            return None;
+        }
+        rx.await.ok()
+    }
+
+    pub fn subscribe_status(&self) -> broadcast::Receiver<StatusSnapshot> {
+        self.status_tx.subscribe()
+    }
+}
+
+pub fn spawn_bridge_actor(
+    config: Config,
+    bluez: Arc<dyn BluezController>,
+    audio: Arc<dyn AudioBackend>,
+) -> BridgeHandle {
+    let (tx, rx) = mpsc::channel(128);
+    let (status_tx, _) = broadcast::channel(64);
+    let handle = BridgeHandle {
+        tx: tx.clone(),
+        status_tx: status_tx.clone(),
+    };
+
+    let initial_vol = config.behavior.default_volume_percent;
+    let initial_state = if config.bluetooth.device_mac.is_some() {
+        BridgeState::Disconnected
+    } else {
+        BridgeState::Unconfigured
+    };
+
+    let actor = BridgeActor {
+        config,
+        bluez,
+        audio,
+        cmd_tx: tx,
+        cmd_rx: rx,
+        status_tx,
+        state: initial_state,
+        active_sources: HashSet::new(),
+        active_sink: None,
+        active_codec: None,
+        volume_percent: initial_vol,
+        quiet_hours_override: None,
+        last_track: None,
+        last_error: None,
+        retry_attempt: 0,
+        consecutive_failures: 0,
+        attempt_seq: 0,
+        connect_waiters: Vec::new(),
+        idle_deadline: None,
+        idle_target: None,
+        backoff_deadline: None,
+        updated_at: Utc::now(),
+    };
+
+    tokio::spawn(actor.run());
+    handle
+}
+
+struct BridgeActor {
+    config: Config,
+    bluez: Arc<dyn BluezController>,
+    audio: Arc<dyn AudioBackend>,
+    cmd_tx: mpsc::Sender<BridgeCommand>,
+    cmd_rx: mpsc::Receiver<BridgeCommand>,
+    status_tx: broadcast::Sender<StatusSnapshot>,
+
+    state: BridgeState,
+    active_sources: HashSet<String>,
+    active_sink: Option<SinkInfo>,
+    active_codec: Option<String>,
+    volume_percent: Option<u8>,
+    quiet_hours_override: Option<bool>,
+    last_track: Option<TrackMetadata>,
+    last_error: Option<String>,
+    retry_attempt: usize,
+    consecutive_failures: usize,
+    attempt_seq: u64,
+    connect_waiters: Vec<oneshot::Sender<Result<SinkInfo, String>>>,
+
+    idle_deadline: Option<Pin<Box<Sleep>>>,
+    idle_target: Option<Instant>,
+    backoff_deadline: Option<Pin<Box<Sleep>>>,
+    updated_at: DateTime<Utc>,
+}
+
+impl BridgeActor {
+    async fn run(mut self) {
+        if self.state == BridgeState::Unconfigured {
+            info!("No Bluetooth speaker configured yet — open Web-UI to Scan & Select");
+        } else {
+            match self.bluez.is_connected().await {
+                Ok(true) => {
+                    info!("Target Bluetooth device is already connected on startup");
+                    if let Ok(sink) = self.audio.wait_for_sink().await {
+                        self.active_sink = Some(sink);
+                    }
+                    self.active_codec = self.audio.get_active_codec().await.ok().flatten();
+                    self.set_state(BridgeState::IdleWait);
+                    self.start_idle_timer();
+                    self.broadcast_status().await;
+                }
+                Ok(false) => {
+                    debug!("Target Bluetooth device is disconnected on startup");
+                }
+                Err(err) => {
+                    warn!("Could not query initial BlueZ connection state: {err}");
+                }
+            }
+        }
+
+        loop {
+            tokio::select! {
+                Some(cmd) = self.cmd_rx.recv() => {
+                    self.handle_command(cmd).await;
+                }
+                () = async {
+                    if let Some(sleep) = &mut self.idle_deadline {
+                        sleep.as_mut().await;
+                    }
+                }, if self.idle_deadline.is_some() => {
+                    self.idle_deadline = None;
+                    self.idle_target = None;
+                    self.handle_idle_timeout().await;
+                }
+                () = async {
+                    if let Some(sleep) = &mut self.backoff_deadline {
+                        sleep.as_mut().await;
+                    }
+                }, if self.backoff_deadline.is_some() => {
+                    self.backoff_deadline = None;
+                    self.handle_backoff_timeout().await;
+                }
+                else => break,
+            }
+        }
+
+        info!("BridgeActor stopped");
+    }
+
+    fn set_state(&mut self, next: BridgeState) {
+        if self.state != next {
+            info!(from = ?self.state, to = ?next, "Bridge state transition");
+            self.state = next;
+            self.updated_at = Utc::now();
+        }
+    }
+
+    async fn build_snapshot(&self) -> StatusSnapshot {
+        let device = self
+            .bluez
+            .device_info()
+            .await
+            .unwrap_or_else(|_| DeviceInfo {
+                name: None,
+                mac: self
+                    .config
+                    .bluetooth
+                    .device_mac
+                    .clone()
+                    .unwrap_or_default(),
+                connected: matches!(self.state, BridgeState::Connected | BridgeState::IdleWait),
+                rssi: None,
+            });
+        let idle_remaining_secs = self
+            .idle_target
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs());
+        let mut active_sources: Vec<String> = self.active_sources.iter().cloned().collect();
+        active_sources.sort();
+
+        let qh_active =
+            quiet_hours::is_quiet_hours_active(&self.config.quiet_hours, self.quiet_hours_override);
+        let max_vol =
+            quiet_hours::effective_max_volume(&self.config.quiet_hours, self.quiet_hours_override);
+
+        StatusSnapshot {
+            state: self.state,
+            locked: self.state == BridgeState::Locked,
+            quiet_hours_active: qh_active,
+            quiet_hours_override: self.quiet_hours_override,
+            effective_max_volume: max_vol,
+            active_sources,
+            active_sink: self.active_sink.clone(),
+            active_codec: self.active_codec.clone(),
+            volume_percent: self.volume_percent,
+            device,
+            last_track: self.last_track.clone(),
+            last_error: self.last_error.clone(),
+            retry_attempt: self.retry_attempt,
+            consecutive_failures: self.consecutive_failures,
+            idle_remaining_secs,
+            updated_at: self.updated_at,
+        }
+    }
+
+    async fn broadcast_status(&self) {
+        if self.status_tx.receiver_count() > 0 {
+            let snap = self.build_snapshot().await;
+            let _ = self.status_tx.send(snap);
+        }
+    }
+
+    fn notify_connect_waiters(&mut self, result: Result<SinkInfo, String>) {
+        for waiter in self.connect_waiters.drain(..) {
+            let _ = waiter.send(result.clone());
+        }
+    }
+
+    fn start_idle_timer(&mut self) {
+        let dur = Duration::from_secs(self.config.behavior.idle_timeout_secs);
+        let target = Instant::now() + dur;
+        self.idle_target = Some(target);
+        self.idle_deadline = Some(Box::pin(tokio::time::sleep_until(target)));
+        debug!(secs = self.config.behavior.idle_timeout_secs, "Started idle timer");
+    }
+
+    fn cancel_idle_timer(&mut self) {
+        if self.idle_deadline.is_some() {
+            debug!("Cancelled idle timer");
+            self.idle_deadline = None;
+            self.idle_target = None;
+        }
+    }
+
+    fn cancel_backoff_timer(&mut self) {
+        self.backoff_deadline = None;
+    }
+
+    async fn handle_command(&mut self, cmd: BridgeCommand) {
+        match cmd {
+            BridgeCommand::SourceEvent(ev) => {
+                self.handle_source_event(ev).await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::BluezEvent(ev) => {
+                self.handle_bluez_event(ev).await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::ManualConnect => {
+                self.handle_manual_connect().await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::ManualDisconnect => {
+                self.handle_manual_disconnect().await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::SetLock(locked) => {
+                self.handle_set_lock(locked).await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::SetQuietHoursOverride(forced) => {
+                info!(override_state = ?forced, "Updated Quiet Hours override");
+                self.quiet_hours_override = forced;
+                // Immediately clamp current sink volume if Quiet Hours is now active
+                if let Some(current_vol) = self.volume_percent {
+                    let clamped = quiet_hours::clamp_volume(
+                        current_vol,
+                        &self.config.quiet_hours,
+                        self.quiet_hours_override,
+                    );
+                    if clamped != current_vol {
+                        self.volume_percent = Some(clamped);
+                        if let Some(sink) = &self.active_sink {
+                            let _ = self.audio.set_sink_volume(&sink.name, clamped).await;
+                        }
+                    }
+                }
+                self.updated_at = Utc::now();
+                self.broadcast_status().await;
+            }
+            BridgeCommand::SelectDevice {
+                mac,
+                auto_connect,
+                reply,
+            } => {
+                let res = self.handle_select_device(mac, auto_connect).await;
+                let _ = reply.send(res);
+                self.broadcast_status().await;
+            }
+            BridgeCommand::SetVolume { percent, reply } => {
+                let clamped = quiet_hours::clamp_volume(
+                    percent,
+                    &self.config.quiet_hours,
+                    self.quiet_hours_override,
+                );
+                if clamped != percent {
+                    info!(requested = percent, clamped, "Clamped volume due to Quiet Hours");
+                }
+                self.volume_percent = Some(clamped);
+                let res = if let Some(sink) = &self.active_sink {
+                    self.audio
+                        .set_sink_volume(&sink.name, clamped)
+                        .await
+                        .map(|_| clamped)
+                        .map_err(|e| e.to_string())
+                } else {
+                    Ok(clamped)
+                };
+                self.updated_at = Utc::now();
+                let _ = reply.send(res);
+                self.broadcast_status().await;
+            }
+            BridgeCommand::EnsureConnectedSink { reply } => {
+                self.handle_ensure_connected_sink(reply).await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::ConnectAttemptFinished { attempt_id, result } => {
+                self.handle_connect_finished(attempt_id, result).await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::GetStatus(reply) => {
+                let snapshot = self.build_snapshot().await;
+                let _ = reply.send(snapshot);
+            }
+        }
+    }
+
+    async fn handle_select_device(&mut self, mac: String, auto_connect: bool) -> Result<(), String> {
+        let upper = mac.trim().to_uppercase();
+        info!(mac = %upper, "Selecting Bluetooth speaker via Scan & Select");
+
+        // Disconnect any previous speaker cleanly
+        if self.state != BridgeState::Unconfigured {
+            let _ = self.bluez.disconnect().await;
+        }
+        self.cancel_idle_timer();
+        self.cancel_backoff_timer();
+        self.active_sink = None;
+        self.active_codec = None;
+        self.retry_attempt = 0;
+        self.consecutive_failures = 0;
+
+        // Pair & trust first, then stop discovery
+        self.bluez
+            .pair_and_trust(&upper)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self.bluez.set_discovery(false).await;
+
+        // Switch runtime target across BlueZ, Audio, and Config
+        self.bluez
+            .set_target_mac(&upper)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.audio.set_target_mac(&upper).await;
+        self.config.bluetooth.device_mac = Some(upper.clone());
+
+        if let Err(err) = self.config.save_persisted_mac(&upper) {
+            warn!("Could not persist selected MAC to disk (continuing in memory): {err}");
+        }
+
+        self.set_state(BridgeState::Disconnected);
+        if auto_connect {
+            self.begin_connect();
+        }
+        Ok(())
+    }
+
+    async fn handle_ensure_connected_sink(
+        &mut self,
+        reply: oneshot::Sender<Result<SinkInfo, String>>,
+    ) {
+        if self.state == BridgeState::Unconfigured {
+            let _ = reply.send(Err(
+                "no Bluetooth speaker selected yet (open Web-UI to Scan & Select)".to_string(),
+            ));
+            return;
+        }
+        if self.state == BridgeState::Locked {
+            let _ = reply.send(Err("bridge is locked (DND/TV mode)".to_string()));
+            return;
+        }
+        if let Some(sink) = self.active_sink.clone() {
+            if matches!(self.state, BridgeState::Connected | BridgeState::IdleWait) {
+                if self.state == BridgeState::IdleWait {
+                    self.start_idle_timer();
+                }
+                let _ = reply.send(Ok(sink));
+                return;
+            }
+        }
+
+        self.connect_waiters.push(reply);
+        if self.state != BridgeState::Connecting {
+            self.cancel_idle_timer();
+            self.cancel_backoff_timer();
+            self.retry_attempt = 0;
+            self.begin_connect();
+        }
+    }
+
+    async fn handle_source_event(&mut self, ev: SourceEvent) {
+        info!(source = %ev.source, event = %ev.event, "Received source event");
+
+        if ev.track_id.is_some() || ev.artist.is_some() || ev.title.is_some() {
+            self.last_track = Some(TrackMetadata {
+                source: ev.source.clone(),
+                track_id: ev.track_id.clone(),
+                artist: ev.artist.clone(),
+                title: ev.title.clone(),
+            });
+            self.updated_at = Utc::now();
+        }
+
+        let event_name = ev.event.as_str();
+        let is_active_event = matches!(event_name, "playing" | "started" | "active");
+        let is_prewarm_event =
+            event_name == "session_connected" && self.config.behavior.prewarm_on_session_connect;
+        let is_inactive_event = matches!(
+            event_name,
+            "paused" | "stopped" | "session_disconnected" | "inactive"
+        );
+
+        if is_active_event {
+            self.active_sources.insert(ev.source.clone());
+        } else if is_inactive_event {
+            self.active_sources.remove(&ev.source);
+        }
+
+        if matches!(self.state, BridgeState::Locked | BridgeState::Unconfigured) {
+            debug!(source = %ev.source, event = %ev.event, state = ?self.state, "Ignoring source event");
+            return;
+        }
+
+        if is_active_event || is_prewarm_event {
+            self.cancel_idle_timer();
+            self.cancel_backoff_timer();
+
+            match self.state {
+                BridgeState::Disconnected | BridgeState::ErrorBackoff => {
+                    self.retry_attempt = 0;
+                    self.begin_connect();
+                }
+                BridgeState::IdleWait => {
+                    self.set_state(BridgeState::Connected);
+                    if let Some(sink) = &self.active_sink {
+                        let _ = self.audio.move_all_streams_to_sink(&sink.name).await;
+                    }
+                }
+                BridgeState::Connected => {
+                    if let Some(sink) = &self.active_sink {
+                        let _ = self.audio.move_all_streams_to_sink(&sink.name).await;
+                    }
+                }
+                BridgeState::Connecting | BridgeState::Locked | BridgeState::Unconfigured => {}
+            }
+        } else if is_inactive_event && self.active_sources.is_empty() {
+            match self.state {
+                BridgeState::Connected => {
+                    self.set_state(BridgeState::IdleWait);
+                    self.start_idle_timer();
+                }
+                BridgeState::ErrorBackoff => {
+                    self.cancel_backoff_timer();
+                    self.retry_attempt = 0;
+                    self.set_state(BridgeState::Disconnected);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn handle_bluez_event(&mut self, ev: BluezConnectionEvent) {
+        match ev {
+            BluezConnectionEvent::Disconnected => {
+                if matches!(self.state, BridgeState::Connected | BridgeState::IdleWait) {
+                    warn!("External Bluetooth disconnect detected");
+                    self.cancel_idle_timer();
+                    self.cancel_backoff_timer();
+                    self.active_sink = None;
+                    self.active_codec = None;
+                    self.active_sources.clear();
+                    self.set_state(BridgeState::Disconnected);
+                }
+            }
+            BluezConnectionEvent::Connected => {
+                if self.state == BridgeState::Disconnected {
+                    info!("External Bluetooth connect detected");
+                    self.last_error = None;
+                    if let Ok(sink) = self.audio.wait_for_sink().await {
+                        self.active_sink = Some(sink);
+                    }
+                    self.active_codec = self.audio.get_active_codec().await.ok().flatten();
+                    self.set_state(BridgeState::IdleWait);
+                    self.start_idle_timer();
+                }
+            }
+        }
+    }
+
+    async fn handle_manual_connect(&mut self) {
+        if matches!(self.state, BridgeState::Locked | BridgeState::Unconfigured) {
+            warn!(state = ?self.state, "Manual connect ignored");
+            return;
+        }
+        self.cancel_idle_timer();
+        self.cancel_backoff_timer();
+        if matches!(
+            self.state,
+            BridgeState::Disconnected | BridgeState::ErrorBackoff
+        ) {
+            self.retry_attempt = 0;
+            self.begin_connect();
+        }
+    }
+
+    async fn handle_manual_disconnect(&mut self) {
+        self.attempt_seq = self.attempt_seq.wrapping_add(1);
+        self.notify_connect_waiters(Err("disconnected manually".to_string()));
+        self.cancel_idle_timer();
+        self.cancel_backoff_timer();
+        self.active_sources.clear();
+        self.active_sink = None;
+        self.active_codec = None;
+        self.retry_attempt = 0;
+
+        if let Err(err) = self.bluez.disconnect().await {
+            warn!("BlueZ disconnect returned error: {err}");
+        }
+        if self.state != BridgeState::Locked {
+            self.set_state(BridgeState::Disconnected);
+        }
+    }
+
+    async fn handle_set_lock(&mut self, locked: bool) {
+        if locked {
+            info!("Activating DND / TV-priority lock");
+            self.attempt_seq = self.attempt_seq.wrapping_add(1);
+            self.notify_connect_waiters(Err("bridge locked (DND/TV mode)".to_string()));
+            self.cancel_idle_timer();
+            self.cancel_backoff_timer();
+            self.active_sink = None;
+            self.active_codec = None;
+            self.retry_attempt = 0;
+            if let Err(err) = self.bluez.disconnect().await {
+                warn!("BlueZ disconnect during lock returned error: {err}");
+            }
+            self.set_state(BridgeState::Locked);
+        } else if self.state == BridgeState::Locked {
+            info!("Releasing DND / TV-priority lock");
+            self.set_state(BridgeState::Disconnected);
+            if !self.active_sources.is_empty() {
+                self.begin_connect();
+            }
+        }
+    }
+
+    fn begin_connect(&mut self) {
+        self.attempt_seq = self.attempt_seq.wrapping_add(1);
+        let attempt_id = self.attempt_seq;
+        self.last_error = None;
+        self.set_state(BridgeState::Connecting);
+
+        let bluez = Arc::clone(&self.bluez);
+        let audio = Arc::clone(&self.audio);
+        let cmd_tx = self.cmd_tx.clone();
+        let enforce_a2dp = self.config.behavior.enforce_a2dp_profile;
+        let clamped_vol = self.volume_percent.map(|v| {
+            quiet_hours::clamp_volume(v, &self.config.quiet_hours, self.quiet_hours_override)
+        });
+        let wake_settle_ms = self.config.bluetooth.wake_settle_ms;
+        let wake_webhook = self.config.bluetooth.wake_webhook.clone();
+
+        tokio::spawn(async move {
+            let result = execute_connect_pipeline(
+                bluez,
+                audio,
+                enforce_a2dp,
+                clamped_vol,
+                wake_settle_ms,
+                wake_webhook,
+            )
+            .await;
+
+            let _ = cmd_tx
+                .send(BridgeCommand::ConnectAttemptFinished { attempt_id, result })
+                .await;
+        });
+    }
+
+    async fn handle_connect_finished(
+        &mut self,
+        attempt_id: u64,
+        result: Result<(SinkInfo, Option<String>), String>,
+    ) {
+        if attempt_id != self.attempt_seq || self.state != BridgeState::Connecting {
+            debug!(attempt_id, current_seq = self.attempt_seq, state = ?self.state, "Ignoring stale connect result");
+            return;
+        }
+
+        match result {
+            Ok((sink, codec)) => {
+                info!(sink = %sink.name, codec = ?codec, "Bluetooth audio pipeline ready");
+                self.active_sink = Some(sink.clone());
+                self.active_codec = codec;
+                self.last_error = None;
+                self.retry_attempt = 0;
+                self.consecutive_failures = 0;
+                self.notify_connect_waiters(Ok(sink));
+                if self.active_sources.is_empty() {
+                    self.set_state(BridgeState::IdleWait);
+                    self.start_idle_timer();
+                } else {
+                    self.set_state(BridgeState::Connected);
+                }
+            }
+            Err(err_msg) => {
+                self.consecutive_failures += 1;
+                error!(
+                    error = %err_msg,
+                    attempt = self.retry_attempt + 1,
+                    consecutive_failures = self.consecutive_failures,
+                    "Bluetooth connect pipeline failed"
+                );
+                self.last_error = Some(err_msg.clone());
+                self.notify_connect_waiters(Err(err_msg));
+
+                // Adapter recovery when consecutive failures reach watchdog threshold
+                if self.config.watchdog.enabled
+                    && self.config.watchdog.adapter_reset_after_failures > 0
+                    && self.consecutive_failures >= self.config.watchdog.adapter_reset_after_failures
+                {
+                    warn!(
+                        failures = self.consecutive_failures,
+                        "Consecutive connect failure threshold reached; resetting Bluetooth adapter"
+                    );
+                    self.consecutive_failures = 0;
+                    let bluez = Arc::clone(&self.bluez);
+                    tokio::spawn(async move {
+                        if let Err(err) = bluez.reset_adapter().await {
+                            warn!("Bluetooth adapter reset failed: {err}");
+                        }
+                    });
+                }
+
+                let backoffs = &self.config.bluetooth.retry_backoffs_secs;
+                if self.retry_attempt < backoffs.len() && !self.active_sources.is_empty() {
+                    let wait_secs = backoffs[self.retry_attempt];
+                    self.retry_attempt += 1;
+                    self.set_state(BridgeState::ErrorBackoff);
+                    let target = Instant::now() + Duration::from_secs(wait_secs);
+                    self.backoff_deadline = Some(Box::pin(tokio::time::sleep_until(target)));
+                    info!(wait_secs, next_attempt = self.retry_attempt, "Scheduled reconnect backoff");
+                } else {
+                    self.retry_attempt = 0;
+                    self.set_state(BridgeState::Disconnected);
+                }
+            }
+        }
+    }
+
+    async fn handle_idle_timeout(&mut self) {
+        if self.state != BridgeState::IdleWait {
+            return;
+        }
+        info!("Idle timeout reached; disconnecting Bluetooth soundbar");
+        self.active_sink = None;
+        self.active_codec = None;
+        if let Err(err) = self.bluez.disconnect().await {
+            warn!("BlueZ disconnect on idle timeout returned error: {err}");
+        }
+        self.set_state(BridgeState::Disconnected);
+        self.broadcast_status().await;
+    }
+
+    async fn handle_backoff_timeout(&mut self) {
+        if self.state != BridgeState::ErrorBackoff {
+            return;
+        }
+        if self.active_sources.is_empty() {
+            self.retry_attempt = 0;
+            self.set_state(BridgeState::Disconnected);
+            self.broadcast_status().await;
+            return;
+        }
+        info!(attempt = self.retry_attempt, "Retrying Bluetooth connect after backoff");
+        self.begin_connect();
+        self.broadcast_status().await;
+    }
+}
+
+async fn execute_connect_pipeline(
+    bluez: Arc<dyn BluezController>,
+    audio: Arc<dyn AudioBackend>,
+    enforce_a2dp: bool,
+    default_volume: Option<u8>,
+    wake_settle_ms: u64,
+    wake_webhook: Option<WakeWebhookConfig>,
+) -> Result<(SinkInfo, Option<String>), String> {
+    if let Some(hook) = &wake_webhook {
+        trigger_wake_webhook(hook).await;
+    }
+
+    bluez.connect().await.map_err(|e| e.to_string())?;
+
+    if enforce_a2dp {
+        if let Err(err) = audio.enforce_a2dp_profile().await {
+            warn!("Could not enforce a2dp-sink profile (continuing): {err}");
+        }
+    }
+
+    let sink = audio.wait_for_sink().await.map_err(|e| e.to_string())?;
+    let codec = audio.get_active_codec().await.ok().flatten();
+
+    if let Err(err) = audio.set_default_sink(&sink.name).await {
+        warn!("Failed to set default sink '{}': {err}", sink.name);
+    }
+
+    if let Some(vol) = default_volume {
+        if let Err(err) = audio.set_sink_volume(&sink.name, vol).await {
+            warn!("Failed to set default volume {vol}%: {err}");
+        }
+    }
+
+    match audio.move_all_streams_to_sink(&sink.name).await {
+        Ok(moved) => debug!(moved, sink = %sink.name, "Moved active streams to Bluetooth sink"),
+        Err(err) => warn!("Failed to move active streams: {err}"),
+    }
+
+    if wake_settle_ms > 0 {
+        debug!(wake_settle_ms, "Waiting for soundbar amplifier wake-settle window");
+        tokio::time::sleep(Duration::from_millis(wake_settle_ms)).await;
+    }
+
+    Ok((sink, codec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{AudioError, StreamInfo};
+    use crate::bluez::{BluezError, DiscoveredDevice};
+    use crate::config::{
+        AudioConfig, BehaviorConfig, BluetoothConfig, MqttConfig, QuietHoursConfig, ServerConfig,
+        WatchdogConfig,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockBluez {
+        connected: AtomicBool,
+        fail_connects: AtomicUsize,
+        connect_calls: AtomicUsize,
+        disconnect_calls: AtomicUsize,
+        reset_calls: AtomicUsize,
+    }
+
+    impl MockBluez {
+        fn new(fail_connects: usize) -> Self {
+            Self {
+                connected: AtomicBool::new(false),
+                fail_connects: AtomicUsize::new(fail_connects),
+                connect_calls: AtomicUsize::new(0),
+                disconnect_calls: AtomicUsize::new(0),
+                reset_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BluezController for MockBluez {
+        async fn connect(&self) -> Result<(), BluezError> {
+            self.connect_calls.fetch_add(1, Ordering::SeqCst);
+            let remaining = self.fail_connects.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.fail_connects.fetch_sub(1, Ordering::SeqCst);
+                return Err(BluezError::Dbus("simulated connect failure".into()));
+            }
+            self.connected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn disconnect(&self) -> Result<(), BluezError> {
+            self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+            self.connected.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn is_connected(&self) -> Result<bool, BluezError> {
+            Ok(self.connected.load(Ordering::SeqCst))
+        }
+
+        async fn device_info(&self) -> Result<DeviceInfo, BluezError> {
+            Ok(DeviceInfo {
+                name: Some("Teufel Soundbar".into()),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                connected: self.connected.load(Ordering::SeqCst),
+                rssi: Some(-52),
+            })
+        }
+
+        async fn start_event_watcher(
+            &self,
+            _tx: mpsc::Sender<BluezConnectionEvent>,
+        ) -> Result<(), BluezError> {
+            Ok(())
+        }
+
+        async fn set_discovery(&self, _enabled: bool) -> Result<(), BluezError> {
+            Ok(())
+        }
+
+        async fn list_devices(&self) -> Result<Vec<DiscoveredDevice>, BluezError> {
+            Ok(vec![])
+        }
+
+        async fn pair_and_trust(&self, _mac: &str) -> Result<(), BluezError> {
+            Ok(())
+        }
+
+        async fn reset_adapter(&self) -> Result<(), BluezError> {
+            self.reset_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn set_target_mac(&self, _mac: &str) -> Result<(), BluezError> {
+            Ok(())
+        }
+
+        async fn target_mac(&self) -> Option<String> {
+            Some("AA:BB:CC:DD:EE:FF".into())
+        }
+    }
+
+    struct MockAudio {
+        a2dp_calls: AtomicUsize,
+        move_calls: AtomicUsize,
+    }
+
+    impl MockAudio {
+        fn new() -> Self {
+            Self {
+                a2dp_calls: AtomicUsize::new(0),
+                move_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AudioBackend for MockAudio {
+        async fn wait_for_sink(&self) -> Result<SinkInfo, AudioError> {
+            Ok(SinkInfo {
+                name: "bluez_output.AA_BB_CC_DD_EE_FF.1".into(),
+                profile: Some("a2dp-sink".into()),
+            })
+        }
+
+        async fn enforce_a2dp_profile(&self) -> Result<(), AudioError> {
+            self.a2dp_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn set_default_sink(&self, _sink_name: &str) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        async fn set_sink_volume(&self, _sink_name: &str, _percent: u8) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        async fn move_all_streams_to_sink(&self, _sink_name: &str) -> Result<usize, AudioError> {
+            self.move_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(1)
+        }
+
+        async fn list_active_streams(&self) -> Result<Vec<StreamInfo>, AudioError> {
+            Ok(vec![])
+        }
+
+        async fn set_stream_volume(&self, _stream_id: &str, _percent: u8) -> Result<(), AudioError> {
+            Ok(())
+        }
+
+        async fn sink_exists(&self, _sink_name: &str) -> Result<bool, AudioError> {
+            Ok(true)
+        }
+
+        async fn get_active_codec(&self) -> Result<Option<String>, AudioError> {
+            Ok(Some("SBC-XQ".into()))
+        }
+
+        async fn set_target_mac(&self, _mac: &str) {}
+    }
+
+    fn test_config(idle_secs: u64, backoffs: Vec<u64>) -> Config {
+        Config {
+            server: ServerConfig::default(),
+            bluetooth: BluetoothConfig {
+                adapter: "hci0".into(),
+                device_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+                connect_timeout_secs: 5,
+                retry_backoffs_secs: backoffs,
+                wake_settle_ms: 0,
+                wake_webhook: None,
+            },
+            behavior: BehaviorConfig {
+                idle_timeout_secs: idle_secs,
+                prewarm_on_session_connect: true,
+                enforce_a2dp_profile: true,
+                default_volume_percent: Some(35),
+                duck_volume_percent: 20,
+                tts_wake_padding_ms: 0,
+            },
+            quiet_hours: QuietHoursConfig {
+                enabled: false,
+                start: "22:00".into(),
+                end: "07:00".into(),
+                max_volume_percent: 30,
+            },
+            audio: AudioConfig::default(),
+            watchdog: WatchdogConfig::default(),
+            mqtt: MqttConfig::default(),
+        }
+    }
+
+    fn ev(source: &str, event: &str) -> SourceEvent {
+        SourceEvent {
+            source: source.into(),
+            event: event.into(),
+            track_id: None,
+            artist: None,
+            title: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn playing_connects_and_idle_disconnects() {
+        let bluez = Arc::new(MockBluez::new(0));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(test_config(1, vec![1]), bluez.clone(), audio.clone());
+
+        handle.send_event(ev("librespot", "playing")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = handle.status().await.unwrap();
+        assert_eq!(st.state, BridgeState::Connected);
+        assert_eq!(st.active_codec.as_deref(), Some("SBC-XQ"));
+        assert_eq!(bluez.connect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(audio.a2dp_calls.load(Ordering::SeqCst), 1);
+
+        handle.send_event(ev("librespot", "paused")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.status().await.unwrap().state, BridgeState::IdleWait);
+
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        assert_eq!(
+            handle.status().await.unwrap().state,
+            BridgeState::Disconnected
+        );
+        assert_eq!(bluez.disconnect_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn quiet_hours_clamps_volume() {
+        let bluez = Arc::new(MockBluez::new(0));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez, audio);
+
+        handle.set_quiet_hours_override(Some(true)).await;
+        let applied = handle.set_volume(85).await.unwrap();
+        assert_eq!(applied, 30);
+
+        handle.set_quiet_hours_override(Some(false)).await;
+        let applied = handle.set_volume(85).await.unwrap();
+        assert_eq!(applied, 85);
+    }
+
+    #[tokio::test]
+    async fn ensure_connected_sink_wakes_and_returns_sink() {
+        let bluez = Arc::new(MockBluez::new(0));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez, audio);
+
+        let sink = handle
+            .ensure_connected_sink()
+            .await
+            .expect("should connect and return sink");
+        assert_eq!(sink.name, "bluez_output.AA_BB_CC_DD_EE_FF.1");
+    }
+
+    #[tokio::test]
+    async fn lock_disconnects_and_blocks_events() {
+        let bluez = Arc::new(MockBluez::new(0));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez.clone(), audio);
+
+        handle.send_event(ev("librespot", "playing")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.status().await.unwrap().state, BridgeState::Connected);
+
+        handle.set_lock(true).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.status().await.unwrap().state, BridgeState::Locked);
+        assert_eq!(bluez.disconnect_calls.load(Ordering::SeqCst), 1);
+        assert!(handle.ensure_connected_sink().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_failure_retries_with_backoff() {
+        let bluez = Arc::new(MockBluez::new(1));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez.clone(), audio);
+
+        handle.send_event(ev("librespot", "playing")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            handle.status().await.unwrap().state,
+            BridgeState::ErrorBackoff
+        );
+
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        assert_eq!(handle.status().await.unwrap().state, BridgeState::Connected);
+        assert_eq!(bluez.connect_calls.load(Ordering::SeqCst), 2);
+    }
+}

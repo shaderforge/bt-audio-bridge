@@ -1,0 +1,346 @@
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::audio::player::{generate_chime_wav, play_alert_audio, AudioSource};
+use crate::audio::AudioBackend;
+use crate::bluez::{BluezController, DiscoveredDevice};
+use crate::config::Config;
+use crate::state::{BridgeHandle, SourceEvent, StatusSnapshot};
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const APP_JS: &str = include_str!("../web/app.js");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Config,
+    pub bridge: BridgeHandle,
+    pub bluez: Arc<dyn BluezController>,
+    pub audio: Arc<dyn AudioBackend>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LockRequest {
+    pub locked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeRequest {
+    pub percent: u8,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VolumeResponse {
+    pub ok: bool,
+    pub applied_percent: u8,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QuietHoursRequest {
+    /// `Some(true)` forces Night Mode ON, `Some(false)` forces OFF, `None` follows schedule.
+    pub forced: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScanRequest {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PairRequest {
+    pub mac: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SelectDeviceRequest {
+    pub mac: String,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlayUrlRequest {
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub duck_others: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+pub struct AckResponse {
+    pub ok: bool,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Embedded Web-UI
+        .route("/", get(ui_index))
+        .route("/style.css", get(ui_css))
+        .route("/app.js", get(ui_js))
+        // Core API & WebSocket
+        .route("/health", get(health))
+        .route("/api/v1/status", get(get_status))
+        .route("/api/v1/ws", get(ws_handler))
+        .route("/api/v1/connect", post(post_connect))
+        .route("/api/v1/disconnect", post(post_disconnect))
+        .route("/api/v1/lock", post(post_lock))
+        .route("/api/v1/quiet-hours", post(post_quiet_hours))
+        .route("/api/v1/volume", post(post_volume))
+        // HTTP / TTS Audio & Chime
+        .route("/api/v1/play", post(post_play))
+        .route("/api/v1/chime", post(post_chime))
+        // Bluetooth Pairing & Scan-and-Select Wizard
+        .route("/api/v1/bluetooth/scan", post(post_bt_scan))
+        .route("/api/v1/bluetooth/devices", get(get_bt_devices))
+        .route("/api/v1/bluetooth/pair", post(post_bt_pair))
+        .route("/api/v1/bluetooth/select", post(post_bt_select))
+        // Internal hooks (librespot, shairport-sync)
+        .route("/internal/event", post(post_internal_event))
+        .with_state(state)
+}
+
+async fn ui_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn ui_css() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE_CSS)
+}
+
+async fn ui_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        APP_JS,
+    )
+}
+
+async fn health() -> &'static str {
+    "ok"
+}
+
+async fn get_status(State(state): State<AppState>) -> Result<Json<StatusSnapshot>, StatusCode> {
+    state
+        .bridge
+        .status()
+        .await
+        .map(Json)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state.bridge))
+}
+
+async fn handle_ws(mut socket: WebSocket, bridge: BridgeHandle) {
+    let mut rx = bridge.subscribe_status();
+
+    if let Some(initial) = bridge.status().await {
+        if let Ok(json) = serde_json::to_string(&initial) {
+            if socket.send(Message::Text(json.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(snapshot) => {
+                        if let Ok(json) = serde_json::to_string(&snapshot) {
+                            if socket.send(Message::Text(json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+async fn post_connect(State(state): State<AppState>) -> (StatusCode, Json<AckResponse>) {
+    state.bridge.manual_connect().await;
+    (StatusCode::ACCEPTED, Json(AckResponse { ok: true }))
+}
+
+async fn post_disconnect(State(state): State<AppState>) -> (StatusCode, Json<AckResponse>) {
+    state.bridge.manual_disconnect().await;
+    (StatusCode::ACCEPTED, Json(AckResponse { ok: true }))
+}
+
+async fn post_lock(
+    State(state): State<AppState>,
+    Json(req): Json<LockRequest>,
+) -> (StatusCode, Json<AckResponse>) {
+    state.bridge.set_lock(req.locked).await;
+    (StatusCode::OK, Json(AckResponse { ok: true }))
+}
+
+async fn post_quiet_hours(
+    State(state): State<AppState>,
+    Json(req): Json<QuietHoursRequest>,
+) -> (StatusCode, Json<AckResponse>) {
+    state.bridge.set_quiet_hours_override(req.forced).await;
+    (StatusCode::OK, Json(AckResponse { ok: true }))
+}
+
+async fn post_volume(
+    State(state): State<AppState>,
+    Json(req): Json<VolumeRequest>,
+) -> Result<Json<VolumeResponse>, (StatusCode, String)> {
+    let applied_percent = state
+        .bridge
+        .set_volume(req.percent)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(VolumeResponse {
+        ok: true,
+        applied_percent,
+    }))
+}
+
+async fn post_play(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let (audio_source, duck_others) = if content_type.contains("application/json") {
+        let req: PlayUrlRequest = serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
+        (AudioSource::Url(req.url), req.duck_others)
+    } else {
+        if body.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "empty audio body".to_string()));
+        }
+        (AudioSource::Bytes(body.to_vec()), true)
+    };
+
+    let sink = state
+        .bridge
+        .ensure_connected_sink()
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+
+    play_alert_audio(
+        &state.config,
+        &state.audio,
+        &sink.name,
+        audio_source,
+        duck_others,
+    )
+    .await
+    .map_err(|e| {
+        warn!("HTTP audio playback failed: {e}");
+        (StatusCode::BAD_GATEWAY, e.to_string())
+    })?;
+
+    Ok(Json(AckResponse { ok: true }))
+}
+
+async fn post_chime(
+    State(state): State<AppState>,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    let sink = state
+        .bridge
+        .ensure_connected_sink()
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+
+    let wav = generate_chime_wav(state.config.behavior.tts_wake_padding_ms);
+    play_alert_audio(
+        &state.config,
+        &state.audio,
+        &sink.name,
+        AudioSource::Wav(wav),
+        true,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    Ok(Json(AckResponse { ok: true }))
+}
+
+async fn post_bt_scan(
+    State(state): State<AppState>,
+    Json(req): Json<ScanRequest>,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    state
+        .bluez
+        .set_discovery(req.enabled)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(AckResponse { ok: true }))
+}
+
+async fn get_bt_devices(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<DiscoveredDevice>>, (StatusCode, String)> {
+    let devices = state
+        .bluez
+        .list_devices()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(devices))
+}
+
+async fn post_bt_pair(
+    State(state): State<AppState>,
+    Json(req): Json<PairRequest>,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    state
+        .bluez
+        .pair_and_trust(&req.mac)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(AckResponse { ok: true }))
+}
+
+async fn post_bt_select(
+    State(state): State<AppState>,
+    Json(req): Json<SelectDeviceRequest>,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    state
+        .bridge
+        .select_device(req.mac, req.auto_connect)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    Ok(Json(AckResponse { ok: true }))
+}
+
+async fn post_internal_event(
+    State(state): State<AppState>,
+    Json(event): Json<SourceEvent>,
+) -> (StatusCode, Json<AckResponse>) {
+    state.bridge.send_event(event).await;
+    (StatusCode::ACCEPTED, Json(AckResponse { ok: true }))
+}

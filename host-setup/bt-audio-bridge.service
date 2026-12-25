@@ -1,0 +1,22 @@
+# Bare-Metal systemd service: /etc/systemd/system/bt-audio-bridge.service
+[Unit]
+Description=bt-audio-bridge (On-Demand Bluetooth Soundbar Orchestrator)
+After=network-online.target bluetooth.service
+Wants=network-online.target bluetooth.service
+
+[Service]
+Type=simple
+User=btbridge
+Group=btbridge
+SupplementaryGroups=bluetooth audio
+StateDirectory=bt-audio-bridge
+Environment=RUST_LOG=bt_audio_bridge=info
+Environment=BT_BRIDGE_CONFIG=/etc/bt-audio-bridge/config.toml
+Environment=PULSE_SERVER=unix:/run/user/1050/pulse/native
+Environment=XDG_RUNTIME_DIR=/run/user/1050
+ExecStart=/usr/local/bin/bt-audio-bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

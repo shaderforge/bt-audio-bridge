@@ -1,0 +1,488 @@
+use std::path::{Path, PathBuf};
+
+use chrono::NaiveTime;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tracing::{info, warn};
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file {path}: {source}")]
+    Read {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse TOML config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Validation(String),
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Config {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub bluetooth: BluetoothConfig,
+    #[serde(default)]
+    pub behavior: BehaviorConfig,
+    #[serde(default)]
+    pub quiet_hours: QuietHoursConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
+    #[serde(default)]
+    pub mqtt: MqttConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            state_dir: default_state_dir(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WakeWebhookConfig {
+    pub url: String,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default = "default_wake_webhook_delay_ms")]
+    pub delay_after_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BluetoothConfig {
+    #[serde(default = "default_adapter")]
+    pub adapter: String,
+    /// Optional on first launch — can be selected via Web-UI Bluetooth Scan & Select.
+    #[serde(default)]
+    pub device_mac: Option<String>,
+    #[serde(default = "default_connect_timeout_secs")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_retry_backoffs_secs")]
+    pub retry_backoffs_secs: Vec<u64>,
+    #[serde(default = "default_wake_settle_ms")]
+    pub wake_settle_ms: u64,
+    #[serde(default)]
+    pub wake_webhook: Option<WakeWebhookConfig>,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            adapter: default_adapter(),
+            device_mac: None,
+            connect_timeout_secs: default_connect_timeout_secs(),
+            retry_backoffs_secs: default_retry_backoffs_secs(),
+            wake_settle_ms: default_wake_settle_ms(),
+            wake_webhook: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BehaviorConfig {
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub prewarm_on_session_connect: bool,
+    #[serde(default = "default_true")]
+    pub enforce_a2dp_profile: bool,
+    pub default_volume_percent: Option<u8>,
+    #[serde(default = "default_duck_volume_percent")]
+    pub duck_volume_percent: u8,
+    #[serde(default = "default_tts_wake_padding_ms")]
+    pub tts_wake_padding_ms: u64,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout_secs: default_idle_timeout_secs(),
+            prewarm_on_session_connect: true,
+            enforce_a2dp_profile: true,
+            default_volume_percent: Some(35),
+            duck_volume_percent: default_duck_volume_percent(),
+            tts_wake_padding_ms: default_tts_wake_padding_ms(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct QuietHoursConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_quiet_start")]
+    pub start: String,
+    #[serde(default = "default_quiet_end")]
+    pub end: String,
+    #[serde(default = "default_quiet_max_vol")]
+    pub max_volume_percent: u8,
+}
+
+impl Default for QuietHoursConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: default_quiet_start(),
+            end: default_quiet_end(),
+            max_volume_percent: default_quiet_max_vol(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AudioConfig {
+    #[serde(default = "default_sink_wait_timeout_secs")]
+    pub sink_wait_timeout_secs: u64,
+    #[serde(default = "default_sink_prefix")]
+    pub sink_prefix: String,
+    #[serde(default = "default_true")]
+    pub stream_monitor_enabled: bool,
+    #[serde(default = "default_stream_monitor_interval_ms")]
+    pub stream_monitor_interval_ms: u64,
+    #[serde(default = "default_watched_stream_clients")]
+    pub watched_stream_clients: Vec<String>,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            sink_wait_timeout_secs: default_sink_wait_timeout_secs(),
+            sink_prefix: default_sink_prefix(),
+            stream_monitor_enabled: true,
+            stream_monitor_interval_ms: default_stream_monitor_interval_ms(),
+            watched_stream_clients: default_watched_stream_clients(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WatchdogConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_watchdog_interval_secs")]
+    pub interval_secs: u64,
+    #[serde(default = "default_adapter_reset_after_failures")]
+    pub adapter_reset_after_failures: usize,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: default_watchdog_interval_secs(),
+            adapter_reset_after_failures: default_adapter_reset_after_failures(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MqttConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mqtt_host")]
+    pub host: String,
+    #[serde(default = "default_mqtt_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default = "default_mqtt_client_id")]
+    pub client_id: String,
+    #[serde(default = "default_mqtt_topic_prefix")]
+    pub topic_prefix: String,
+    #[serde(default = "default_mqtt_discovery_prefix")]
+    pub discovery_prefix: String,
+    #[serde(default = "default_mqtt_device_name")]
+    pub device_name: String,
+}
+
+impl Default for MqttConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: default_mqtt_host(),
+            port: default_mqtt_port(),
+            username: None,
+            password: None,
+            client_id: default_mqtt_client_id(),
+            topic_prefix: default_mqtt_topic_prefix(),
+            discovery_prefix: default_mqtt_discovery_prefix(),
+            device_name: default_mqtt_device_name(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDevice {
+    device_mac: String,
+}
+
+fn default_bind() -> String {
+    "0.0.0.0:8080".to_string()
+}
+fn default_state_dir() -> String {
+    "/var/lib/bt-audio-bridge".to_string()
+}
+fn default_adapter() -> String {
+    "hci0".to_string()
+}
+fn default_connect_timeout_secs() -> u64 {
+    15
+}
+fn default_retry_backoffs_secs() -> Vec<u64> {
+    vec![2, 5, 10]
+}
+fn default_wake_settle_ms() -> u64 {
+    2500
+}
+fn default_wake_webhook_delay_ms() -> u64 {
+    3000
+}
+fn default_idle_timeout_secs() -> u64 {
+    300
+}
+fn default_duck_volume_percent() -> u8 {
+    20
+}
+fn default_tts_wake_padding_ms() -> u64 {
+    700
+}
+fn default_quiet_start() -> String {
+    "22:00".to_string()
+}
+fn default_quiet_end() -> String {
+    "07:00".to_string()
+}
+fn default_quiet_max_vol() -> u8 {
+    35
+}
+fn default_sink_wait_timeout_secs() -> u64 {
+    10
+}
+fn default_sink_prefix() -> String {
+    "bluez_output.".to_string()
+}
+fn default_stream_monitor_interval_ms() -> u64 {
+    1000
+}
+fn default_watched_stream_clients() -> Vec<String> {
+    vec![
+        "librespot".to_string(),
+        "shairport".to_string(),
+        "snapclient".to_string(),
+    ]
+}
+fn default_watchdog_interval_secs() -> u64 {
+    30
+}
+fn default_adapter_reset_after_failures() -> usize {
+    3
+}
+fn default_mqtt_host() -> String {
+    "127.0.0.1".to_string()
+}
+fn default_mqtt_port() -> u16 {
+    1883
+}
+fn default_mqtt_client_id() -> String {
+    "bt-audio-bridge".to_string()
+}
+fn default_mqtt_topic_prefix() -> String {
+    "bt_audio_bridge".to_string()
+}
+fn default_mqtt_discovery_prefix() -> String {
+    "homeassistant".to_string()
+}
+fn default_mqtt_device_name() -> String {
+    "Teufel Soundbar Bridge".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    /// Loads config from `path` if it exists, otherwise falls back to defaults so the
+    /// daemon can boot directly into Web-UI Scan & Select onboarding.
+    pub fn load_or_default(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path_ref = path.as_ref();
+        let mut cfg = if path_ref.exists() {
+            let raw = std::fs::read_to_string(path_ref).map_err(|source| ConfigError::Read {
+                path: path_ref.display().to_string(),
+                source,
+            })?;
+            toml::from_str::<Config>(&raw)?
+        } else {
+            warn!(
+                path = %path_ref.display(),
+                "Config file not found; starting with defaults (configure speaker in Web-UI)"
+            );
+            Config::default()
+        };
+
+        // Treat empty/placeholder MAC as unconfigured
+        if let Some(mac) = &cfg.bluetooth.device_mac {
+            let trimmed = mac.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("AA:BB:CC:DD:EE:FF") {
+                cfg.bluetooth.device_mac = None;
+            }
+        }
+
+        // Load previously selected device MAC from state_dir if saved via Web-UI
+        if let Some(saved_mac) = cfg.load_persisted_mac() {
+            info!(mac = %saved_mac, "Loaded speaker MAC from persisted Web-UI selection");
+            cfg.bluetooth.device_mac = Some(saved_mac);
+        }
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(mac) = &self.bluetooth.device_mac {
+            if !is_valid_mac(mac) {
+                return Err(ConfigError::Validation(format!(
+                    "bluetooth.device_mac '{mac}' must be in format AA:BB:CC:DD:EE:FF"
+                )));
+            }
+        }
+        if let Some(vol) = self.behavior.default_volume_percent {
+            if vol > 100 {
+                return Err(ConfigError::Validation(format!(
+                    "behavior.default_volume_percent ({vol}) must be <= 100"
+                )));
+            }
+        }
+        if self.behavior.duck_volume_percent > 100 {
+            return Err(ConfigError::Validation(format!(
+                "behavior.duck_volume_percent ({}) must be <= 100",
+                self.behavior.duck_volume_percent
+            )));
+        }
+        if self.quiet_hours.max_volume_percent > 100 {
+            return Err(ConfigError::Validation(format!(
+                "quiet_hours.max_volume_percent ({}) must be <= 100",
+                self.quiet_hours.max_volume_percent
+            )));
+        }
+        NaiveTime::parse_from_str(&self.quiet_hours.start, "%H:%M").map_err(|_| {
+            ConfigError::Validation(format!(
+                "quiet_hours.start '{}' must be HH:MM",
+                self.quiet_hours.start
+            ))
+        })?;
+        NaiveTime::parse_from_str(&self.quiet_hours.end, "%H:%M").map_err(|_| {
+            ConfigError::Validation(format!(
+                "quiet_hours.end '{}' must be HH:MM",
+                self.quiet_hours.end
+            ))
+        })?;
+        Ok(())
+    }
+
+    pub fn persisted_device_path(&self) -> PathBuf {
+        Path::new(&self.server.state_dir).join("device.json")
+    }
+
+    pub fn load_persisted_mac(&self) -> Option<String> {
+        let path = self.persisted_device_path();
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let data: PersistedDevice = serde_json::from_str(&raw).ok()?;
+        if is_valid_mac(&data.device_mac) {
+            Some(data.device_mac.to_uppercase())
+        } else {
+            None
+        }
+    }
+
+    pub fn save_persisted_mac(&self, mac: &str) -> Result<(), String> {
+        if !is_valid_mac(mac) {
+            return Err(format!("invalid MAC address '{mac}'"));
+        }
+        let path = self.persisted_device_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
+        }
+        let payload = serde_json::to_string_pretty(&PersistedDevice {
+            device_mac: mac.to_uppercase(),
+        })
+        .map_err(|e| e.to_string())?;
+        std::fs::write(&path, payload)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn bluez_adapter_path(&self) -> String {
+        format!("/org/bluez/{}", self.bluetooth.adapter)
+    }
+
+    pub fn mac_underscored_or_default(&self) -> String {
+        self.bluetooth
+            .device_mac
+            .as_deref()
+            .map(mac_to_underscored)
+            .unwrap_or_else(|| "unconfigured".to_string())
+    }
+}
+
+pub fn is_valid_mac(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub fn mac_to_underscored(mac: &str) -> String {
+    mac.to_uppercase().replace(':', "_")
+}
+
+pub fn bluez_device_path_for(adapter: &str, mac: &str) -> String {
+    format!("/org/bluez/{adapter}/dev_{}", mac_to_underscored(mac))
+}
+
+pub fn bluez_card_name_for(mac: &str) -> String {
+    format!("bluez_card.{}", mac_to_underscored(mac))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_missing_device_mac_for_onboarding() {
+        let raw = r#"
+[bluetooth]
+adapter = "hci0"
+"#;
+        let cfg: Config = toml::from_str(raw).expect("valid toml");
+        cfg.validate().expect("valid unconfigured config");
+        assert!(cfg.bluetooth.device_mac.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_mac_when_provided() {
+        let raw = r#"
+[bluetooth]
+device_mac = "not-a-mac"
+"#;
+        let cfg: Config = toml::from_str(raw).expect("valid toml");
+        assert!(cfg.validate().is_err());
+    }
+}
