@@ -36,6 +36,15 @@ install -d /etc/wireplumber/wireplumber.conf.d
 install -m 0644 "${SCRIPT_DIR}/51-bt-bridge.conf" /etc/wireplumber/wireplumber.conf.d/51-bt-bridge.conf
 install -m 0644 "${SCRIPT_DIR}/dbus-bt-bridge.conf" /etc/dbus-1/system.d/bt-bridge.conf
 
+echo "==> Disabling btusb autosuspend (prevents periodic A2DP drops on Realtek/Intel dongles)..."
+cat <<'EOF' > /etc/modprobe.d/btusb-no-autosuspend.conf
+options btusb enable_autosuspend=0
+EOF
+cat <<'EOF' > /etc/udev/rules.d/99-bt-no-autosuspend.rules
+ACTION=="add", SUBSYSTEM=="usb", ATTR{bDeviceClass}=="e0", ATTR{power/control}="on"
+EOF
+udevadm control --reload-rules 2>/dev/null || true
+
 echo "==> Reloading D-Bus & enabling Bluetooth + Avahi..."
 systemctl reload dbus || true
 systemctl enable --now bluetooth avahi-daemon
