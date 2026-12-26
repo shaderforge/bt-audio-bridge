@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 220" width="960" height="220">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0f19"/>
+      <stop offset="55%" stop-color="#131b2e"/>
+      <stop offset="100%" stop-color="#172038"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="50%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#22c55e"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#3b82f6" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="220" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="958" height="218" rx="17" fill="none" stroke="#26314a" stroke-width="2"/>
+  <ellipse cx="180" cy="40" rx="220" ry="120" fill="url(#glow)"/>
+
+  <!-- Bluetooth + Soundwave Emblem -->
+  <g transform="translate(68, 56)">
+    <rect x="0" y="0" width="108" height="108" rx="24" fill="#17223b" stroke="#3b82f6" stroke-opacity="0.55" stroke-width="2"/>
+    <!-- Bluetooth rune -->
+    <path d="M44 26 L44 82 M44 26 L66 43 L34 66 M34 42 L66 65 L44 82"
+          fill="none" stroke="#60a5fa" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- Sound waves -->
+    <path d="M77 40 C85 48 85 60 77 68" fill="none" stroke="#22c55e" stroke-width="4.5" stroke-linecap="round"/>
+    <path d="M87 31 C99 44 99 64 87 77" fill="none" stroke="#22c55e" stroke-opacity="0.6" stroke-width="4" stroke-linecap="round"/>
+  </g>
+
+  <!-- Title & Tagline -->
+  <text x="206" y="100" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="44" font-weight="700" fill="#f8fafc" letter-spacing="-0.5">
+    bt-audio-bridge
+  </text>
+  <rect x="206" y="114" width="120" height="4" rx="2" fill="url(#accent)"/>
+  <text x="206" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="18" fill="#94a3b8">
+    Headless On-Demand Bluetooth Soundbar Bridge in Rust
+  </text>
+
+  <!-- Feature Pills -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="600">
+    <rect x="206" y="162" width="94" height="26" rx="13" fill="#1e293b" stroke="#334155"/>
+    <text x="253" y="179" text-anchor="middle" fill="#93c5fd">AirPlay 2</text>
+
+    <rect x="308" y="162" width="132" height="26" rx="13" fill="#1e293b" stroke="#334155"/>
+    <text x="374" y="179" text-anchor="middle" fill="#86efac">Spotify Connect</text>
+
+    <rect x="448" y="162" width="132" height="26" rx="13" fill="#1e293b" stroke="#334155"/>
+    <text x="514" y="179" text-anchor="middle" fill="#c4b5fd">Home Assistant</text>
+
+    <rect x="588" y="162" width="136" height="26" rx="13" fill="#1e293b" stroke="#334155"/>
+    <text x="656" y="179" text-anchor="middle" fill="#fcd34d">PipeWire + BlueZ</text>
+
+    <rect x="732" y="162" width="112" height="26" rx="13" fill="#1e293b" stroke="#334155"/>
+    <text x="788" y="179" text-anchor="middle" fill="#f9a8d4">TTS Ducking</text>
+  </g>
+</svg>
