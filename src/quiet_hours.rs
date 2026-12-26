@@ -72,6 +72,7 @@ mod tests {
             start: "22:00".into(),
             end: "07:00".into(),
             max_volume_percent: 30,
+            compressor_sink: None,
         };
         assert_eq!(clamp_volume(80, &cfg, None), 80);
         assert_eq!(clamp_volume(80, &cfg, Some(true)), 30);

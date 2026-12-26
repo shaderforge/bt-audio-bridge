@@ -109,3 +109,14 @@ services:
       - ./data/music-assistant:/data
     depends_on:
       - shairport-sync
+
+  piper-tts:
+    image: rhasspy/wyoming-piper:latest
+    container_name: bt-piper-tts
+    profiles: ["tts"]
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./data/piper:/data
+    command:
+      - --voice=de_DE-thorsten-medium

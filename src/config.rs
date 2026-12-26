@@ -25,6 +25,9 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub bluetooth: BluetoothConfig,
+    /// Optional multi-speaker profiles (can also be added/switched via Web-UI or API).
+    #[serde(default)]
+    pub speakers: Vec<SpeakerProfile>,
     #[serde(default)]
     pub behavior: BehaviorConfig,
     #[serde(default)]
@@ -32,9 +35,75 @@ pub struct Config {
     #[serde(default)]
     pub audio: AudioConfig,
     #[serde(default)]
+    pub tts: TtsConfig,
+    #[serde(default)]
+    pub avrcp: AvrcpConfig,
+    #[serde(default)]
     pub watchdog: WatchdogConfig,
     #[serde(default)]
     pub mqtt: MqttConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SpeakerProfile {
+    pub id: String,
+    pub name: String,
+    pub mac: String,
+    #[serde(default)]
+    pub wake_settle_ms: Option<u64>,
+    #[serde(default)]
+    pub default_volume_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TtsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// "piper" (local Piper HTTP server) or "openai" (OpenAI / Speaches / LocalAI `/v1/audio/speech`)
+    #[serde(default = "default_tts_provider")]
+    pub provider: String,
+    #[serde(default = "default_tts_endpoint")]
+    pub endpoint: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: default_tts_provider(),
+            endpoint: default_tts_endpoint(),
+            voice: None,
+            model: None,
+            api_key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AvrcpConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional HTTP webhook URL invoked on AVRCP remote media-key presses (play/pause/next/previous).
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+}
+
+impl Default for AvrcpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            webhook_url: None,
+            bearer_token: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -131,6 +200,9 @@ pub struct QuietHoursConfig {
     pub end: String,
     #[serde(default = "default_quiet_max_vol")]
     pub max_volume_percent: u8,
+    /// Optional PipeWire filter-chain sink name (e.g. "night_drc_sink") for Dynamic Range Compression during Quiet Hours.
+    #[serde(default)]
+    pub compressor_sink: Option<String>,
 }
 
 impl Default for QuietHoursConfig {
@@ -140,6 +212,7 @@ impl Default for QuietHoursConfig {
             start: default_quiet_start(),
             end: default_quiet_end(),
             max_volume_percent: default_quiet_max_vol(),
+            compressor_sink: None,
         }
     }
 }
@@ -359,6 +432,12 @@ fn default_mqtt_discovery_prefix() -> String {
 fn default_mqtt_device_name() -> String {
     "Teufel Soundbar Bridge".to_string()
 }
+fn default_tts_provider() -> String {
+    "piper".to_string()
+}
+fn default_tts_endpoint() -> String {
+    "http://127.0.0.1:5000".to_string()
+}
 fn default_true() -> bool {
     true
 }
@@ -400,6 +479,34 @@ impl Config {
         if let Some(saved_settings) = cfg.load_persisted_settings() {
             info!("Loaded runtime settings overrides from settings.json");
             cfg.apply_runtime_settings(&saved_settings);
+        }
+
+        // Load saved multi-speaker profiles (speakers.json) and merge with config.toml
+        for sp in cfg.load_persisted_speakers() {
+            if !cfg
+                .speakers
+                .iter()
+                .any(|existing| existing.mac.eq_ignore_ascii_case(&sp.mac))
+            {
+                cfg.speakers.push(sp);
+            }
+        }
+
+        // Ensure configured device_mac is represented in the speaker profile list
+        if let Some(mac) = cfg.bluetooth.device_mac.clone() {
+            if !cfg
+                .speakers
+                .iter()
+                .any(|s| s.mac.eq_ignore_ascii_case(&mac))
+            {
+                cfg.speakers.push(SpeakerProfile {
+                    id: slugify_speaker_id(&mac),
+                    name: format!("Speaker ({mac})"),
+                    mac: mac.to_uppercase(),
+                    wake_settle_ms: None,
+                    default_volume_percent: None,
+                });
+            }
         }
 
         cfg.validate()?;
@@ -454,6 +561,33 @@ impl Config {
 
     pub fn persisted_settings_path(&self) -> PathBuf {
         Path::new(&self.server.state_dir).join("settings.json")
+    }
+
+    pub fn persisted_speakers_path(&self) -> PathBuf {
+        Path::new(&self.server.state_dir).join("speakers.json")
+    }
+
+    pub fn load_persisted_speakers(&self) -> Vec<SpeakerProfile> {
+        let Ok(raw) = std::fs::read_to_string(self.persisted_speakers_path()) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<SpeakerProfile>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| is_valid_mac(&s.mac))
+            .collect()
+    }
+
+    pub fn save_persisted_speakers(&self, speakers: &[SpeakerProfile]) -> Result<(), String> {
+        let path = self.persisted_speakers_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
+        }
+        let payload = serde_json::to_string_pretty(speakers).map_err(|e| e.to_string())?;
+        std::fs::write(&path, payload)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        Ok(())
     }
 
     pub fn runtime_settings(&self) -> RuntimeSettings {
@@ -567,6 +701,24 @@ pub fn bluez_device_path_for(adapter: &str, mac: &str) -> String {
 
 pub fn bluez_card_name_for(mac: &str) -> String {
     format!("bluez_card.{}", mac_to_underscored(mac))
+}
+
+pub fn slugify_speaker_id(name_or_mac: &str) -> String {
+    let slug: String = name_or_mac
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let collapsed = slug
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if collapsed.is_empty() {
+        "speaker".to_string()
+    } else {
+        collapsed
+    }
 }
 
 #[cfg(test)]

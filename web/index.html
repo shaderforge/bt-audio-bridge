@@ -33,7 +33,17 @@
         </section>
 
         <section class="card">
-          <h2>Speaker Status</h2>
+          <div class="card-header">
+            <h2>Speaker Status</h2>
+            <span class="signal-pill" id="signal-pill" title="Live audio stream activity">
+              <span class="bars"><i></i><i></i><i></i></span>
+              <span id="signal-label">Idle</span>
+            </span>
+          </div>
+          <div class="speaker-switcher" id="speaker-switcher" hidden>
+            <label for="speaker-select">Active Speaker Profile</label>
+            <select id="speaker-select"></select>
+          </div>
           <div class="kv-grid">
             <div class="kv"><span>Device</span><strong id="dev-name">–</strong></div>
             <div class="kv"><span>MAC</span><code id="dev-mac">–</code></div>
@@ -79,6 +89,16 @@
             <button type="submit" class="btn primary">Play</button>
           </form>
           <div class="status-msg" id="play-msg"></div>
+
+          <div id="tts-box" hidden>
+            <hr class="divider">
+            <h3>Speak Announcement (TTS)</h3>
+            <form id="say-form" class="stack">
+              <input type="text" id="say-text" placeholder="Dinner is ready!" required>
+              <button type="submit" class="btn primary">Speak</button>
+            </form>
+            <div class="status-msg" id="say-msg"></div>
+          </div>
         </section>
 
         <section class="card full" id="bt-wizard">

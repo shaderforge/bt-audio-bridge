@@ -1,3 +1,4 @@
+pub mod avrcp;
 pub mod dbus;
 
 use async_trait::async_trait;

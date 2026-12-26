@@ -8,6 +8,7 @@ mod metrics;
 mod mqtt;
 mod quiet_hours;
 mod state;
+mod tts;
 mod wake;
 mod watchdog;
 
@@ -23,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 use crate::api::AppState;
 use crate::audio::monitor::spawn_stream_monitor;
 use crate::audio::pulse::PactlAudioBackend;
+use crate::bluez::avrcp::spawn_avrcp_watcher;
 use crate::bluez::dbus::DbusBluezController;
 use crate::bluez::BluezController;
 use crate::config::Config;
@@ -93,8 +95,12 @@ async fn main() {
         Arc::clone(&audio),
     );
 
+    // Watch BlueZ AVRCP remote media-key events (forwards to MQTT & optional webhook).
+    let (avrcp_tx, _) = tokio::sync::broadcast::channel(32);
+    spawn_avrcp_watcher(cfg.avrcp.clone(), avrcp_tx.clone());
+
     // Optional Home Assistant MQTT Auto-Discovery client.
-    spawn_mqtt_client(cfg.clone(), bridge.clone(), Arc::clone(&audio));
+    spawn_mqtt_client(cfg.clone(), bridge.clone(), Arc::clone(&audio), avrcp_tx);
 
     // Subscribe to BlueZ PropertiesChanged signals so external disconnects are handled immediately.
     let (bz_tx, mut bz_rx) = mpsc::channel(32);

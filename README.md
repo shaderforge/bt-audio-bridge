@@ -143,7 +143,11 @@ Contributions welcome via PR!
 | `/api/v1/quiet-hours` | `POST` | Night mode override (`{"forced": true \| false \| null}`) |
 | `/api/v1/volume` | `POST` | Set digital output volume (`{"percent": 80}`) |
 | `/api/v1/play` | `POST` | Play audio URL (`{"url":"...","duck_others":true}`) or raw WAV/MP3/OGG bytes |
+| `/api/v1/say` | `POST` | Speak text via Piper / OpenAI-compatible TTS with ducking (`{"text":"Dinner is ready"}`) |
 | `/api/v1/chime` | `POST` | Play built-in two-tone chime with ducking & wake-padding |
+| `/api/v1/speakers` | `GET` / `POST` | List or upsert multi-speaker profiles (`speakers.json`) |
+| `/api/v1/speakers/active` | `POST` | Switch active Bluetooth speaker profile live (`{"id":"patio"}`) |
+| `/api/v1/speakers/{id}` | `DELETE` | Remove a saved speaker profile |
 | `/api/v1/settings` | `GET` / `POST` | Read or update runtime settings live (persisted to `settings.json`) |
 | `/api/v1/diagnostics` | `GET` | System health report (BlueZ, PipeWire, `btusb` autosuspend, recent logs) |
 | `/api/v1/bluetooth/scan` | `POST` | Start/stop Bluetooth discovery (`{"enabled": true}`) |
@@ -178,6 +182,15 @@ Scrape `http://<SERVER-IP>:8080/metrics` with Prometheus and import [dashboards/
 ## Wired / USB-DAC Fallback
 
 Set `audio.fallback_sink` in `config.toml` (or in the Web-UI **Settings** tab) to any local PipeWire/ALSA sink (e.g. `alsa_output.usb-DAC.analog-stereo`). If Bluetooth fails all retry attempts during active playback — or when toggled manually via the Web-UI / `POST /api/v1/fallback` — streams automatically route to the wired sink so playback never stays silent.
+
+---
+
+## Multi-Speaker Profiles, Built-in TTS, AVRCP & Night DRC
+
+- **Multi-Speaker Profiles:** Pair multiple Bluetooth speakers via Scan & Select (or define `[[speakers]]` in `config.toml`), each with its own `wake_settle_ms` and `default_volume_percent`, and switch live from the Web-UI dropdown, `POST /api/v1/speakers/active`, or MQTT (`bt_audio_bridge/cmd/speaker`).
+- **Built-in TTS (`POST /api/v1/say`):** Point `[tts]` at a local Piper HTTP server (`docker compose --profile tts up -d`) or any OpenAI-compatible `/v1/audio/speech` endpoint for one-call spoken announcements with automatic music ducking.
+- **AVRCP Remote Media Keys:** Remote play/pause/next/previous events from your soundbar are watched on BlueZ `org.bluez.MediaPlayer1` and forwarded to MQTT (`bt_audio_bridge/event/avrcp`) and an optional `[avrcp]` webhook.
+- **Night-Mode Dynamic Range Compressor:** Install [host-setup/52-night-compressor.conf](host-setup/52-night-compressor.conf) into `/etc/pipewire/pipewire.conf.d/` and set `quiet_hours.compressor_sink = "night_drc_sink"` to automatically tame loud bass/peaks during Quiet Hours.
 
 ---
 

@@ -7,6 +7,7 @@ use tracing::{debug, info, warn};
 
 use crate::audio::player::{generate_chime_wav, play_alert_audio, AudioSource};
 use crate::audio::AudioBackend;
+use crate::bluez::avrcp::AvrcpEvent;
 use crate::config::Config;
 use crate::state::{BridgeHandle, StatusSnapshot};
 
@@ -15,6 +16,7 @@ pub fn spawn_mqtt_client(
     config: Config,
     bridge: BridgeHandle,
     audio: Arc<dyn AudioBackend>,
+    avrcp_tx: tokio::sync::broadcast::Sender<AvrcpEvent>,
 ) {
     if !config.mqtt.enabled {
         info!("MQTT / Home Assistant integration disabled in config");
@@ -53,6 +55,21 @@ pub fn spawn_mqtt_client(
         }
     });
 
+    // Task 1b: Forward AVRCP remote media-key events to `{prefix}/event/avrcp`
+    let avrcp_client = client.clone();
+    let avrcp_prefix = prefix.clone();
+    let mut avrcp_rx = avrcp_tx.subscribe();
+    tokio::spawn(async move {
+        while let Ok(ev) = avrcp_rx.recv().await {
+            if let Ok(payload) = serde_json::to_string(&ev) {
+                let topic = format!("{avrcp_prefix}/event/avrcp");
+                let _ = avrcp_client
+                    .publish(&topic, QoS::AtLeastOnce, false, payload)
+                    .await;
+            }
+        }
+    });
+
     // Task 2: MQTT EventLoop (handles reconnects, discovery publish, and incoming HA commands)
     tokio::spawn(async move {
         info!(
@@ -75,6 +92,7 @@ pub fn spawn_mqtt_client(
                         format!("{prefix}/cmd/lock"),
                         format!("{prefix}/cmd/quiet_hours"),
                         format!("{prefix}/cmd/action"),
+                        format!("{prefix}/cmd/speaker"),
                     ] {
                         if let Err(err) = client.subscribe(&sub, QoS::AtLeastOnce).await {
                             warn!(topic = %sub, "Failed to subscribe to MQTT topic: {err}");
@@ -120,6 +138,16 @@ async fn handle_mqtt_command(
             let forced =
                 payload.eq_ignore_ascii_case("ON") || payload.eq_ignore_ascii_case("true");
             bridge.set_quiet_hours_override(Some(forced)).await;
+        }
+    } else if topic == format!("{prefix}/cmd/speaker") {
+        let id = payload.trim().to_string();
+        if !id.is_empty() {
+            let bridge = bridge.clone();
+            tokio::spawn(async move {
+                if let Err(err) = bridge.switch_speaker(id, true).await {
+                    warn!("MQTT speaker switch failed: {err}");
+                }
+            });
         }
     } else if topic == format!("{prefix}/cmd/action") {
         match payload.to_lowercase().as_str() {

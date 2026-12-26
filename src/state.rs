@@ -11,7 +11,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::audio::{AudioBackend, SinkInfo};
 use crate::bluez::{BluezConnectionEvent, BluezController, DeviceInfo};
-use crate::config::{Config, RuntimeSettings, WakeWebhookConfig};
+use crate::config::{
+    is_valid_mac, slugify_speaker_id, Config, RuntimeSettings, SpeakerProfile, WakeWebhookConfig,
+};
 use crate::metrics::BridgeMetrics;
 use crate::quiet_hours;
 use crate::wake::trigger_wake_webhook;
@@ -56,7 +58,12 @@ pub struct StatusSnapshot {
     pub fallback_sink: Option<String>,
     pub quiet_hours_active: bool,
     pub quiet_hours_override: Option<bool>,
+    pub night_compressor_active: bool,
     pub effective_max_volume: u8,
+    pub audio_flowing: bool,
+    pub tts_enabled: bool,
+    pub speakers: Vec<SpeakerProfile>,
+    pub active_speaker_id: Option<String>,
     pub active_sources: Vec<String>,
     pub active_sink: Option<SinkInfo>,
     pub active_codec: Option<String>,
@@ -86,6 +93,20 @@ enum BridgeCommand {
         mac: String,
         auto_connect: bool,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    ListSpeakers(oneshot::Sender<Vec<SpeakerProfile>>),
+    UpsertSpeaker {
+        profile: SpeakerProfile,
+        reply: oneshot::Sender<Result<Vec<SpeakerProfile>, String>>,
+    },
+    DeleteSpeaker {
+        id: String,
+        reply: oneshot::Sender<Result<Vec<SpeakerProfile>, String>>,
+    },
+    SwitchSpeaker {
+        id: String,
+        auto_connect: bool,
+        reply: oneshot::Sender<Result<SpeakerProfile, String>>,
     },
     SetVolume {
         percent: u8,
@@ -160,6 +181,64 @@ impl BridgeHandle {
         self.tx
             .send(BridgeCommand::SelectDevice {
                 mac,
+                auto_connect,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
+    }
+
+    pub async fn list_speakers(&self) -> Vec<SpeakerProfile> {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(BridgeCommand::ListSpeakers(tx)).await.is_err() {
+            return vec![];
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn upsert_speaker(
+        &self,
+        profile: SpeakerProfile,
+    ) -> Result<Vec<SpeakerProfile>, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::UpsertSpeaker {
+                profile,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
+    }
+
+    pub async fn delete_speaker(&self, id: String) -> Result<Vec<SpeakerProfile>, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::DeleteSpeaker {
+                id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
+    }
+
+    pub async fn switch_speaker(
+        &self,
+        id: String,
+        auto_connect: bool,
+    ) -> Result<SpeakerProfile, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::SwitchSpeaker {
+                id,
                 auto_connect,
                 reply: reply_tx,
             })
@@ -262,6 +341,7 @@ pub fn spawn_bridge_actor(
         status_tx,
         state: initial_state,
         fallback_active: false,
+        night_compressor_active: false,
         active_sources: HashSet::new(),
         active_sink: None,
         active_codec: None,
@@ -294,6 +374,7 @@ struct BridgeActor {
 
     state: BridgeState,
     fallback_active: bool,
+    night_compressor_active: bool,
     active_sources: HashSet<String>,
     active_sink: Option<SinkInfo>,
     active_codec: Option<String>,
@@ -400,6 +481,15 @@ impl BridgeActor {
             quiet_hours::is_quiet_hours_active(&self.config.quiet_hours, self.quiet_hours_override);
         let max_vol =
             quiet_hours::effective_max_volume(&self.config.quiet_hours, self.quiet_hours_override);
+        let active_speaker_id = self.config.bluetooth.device_mac.as_deref().and_then(|mac| {
+            self.config
+                .speakers
+                .iter()
+                .find(|s| s.mac.eq_ignore_ascii_case(mac))
+                .map(|s| s.id.clone())
+        });
+        let audio_flowing = !self.active_sources.is_empty()
+            && (self.state == BridgeState::Connected || self.fallback_active);
 
         StatusSnapshot {
             state: self.state,
@@ -408,7 +498,12 @@ impl BridgeActor {
             fallback_sink: self.config.audio.fallback_sink.clone(),
             quiet_hours_active: qh_active,
             quiet_hours_override: self.quiet_hours_override,
+            night_compressor_active: self.night_compressor_active && qh_active,
             effective_max_volume: max_vol,
+            audio_flowing,
+            tts_enabled: self.config.tts.enabled,
+            speakers: self.config.speakers.clone(),
+            active_speaker_id,
             active_sources,
             active_sink: self.active_sink.clone(),
             active_codec: self.active_codec.clone(),
@@ -486,6 +581,10 @@ impl BridgeActor {
             BridgeCommand::SetQuietHoursOverride(forced) => {
                 info!(override_state = ?forced, "Updated Quiet Hours override");
                 self.quiet_hours_override = forced;
+                let qh_active = quiet_hours::is_quiet_hours_active(
+                    &self.config.quiet_hours,
+                    self.quiet_hours_override,
+                );
                 // Immediately clamp current sink volume if Quiet Hours is now active
                 if let Some(current_vol) = self.volume_percent {
                     let clamped = quiet_hours::clamp_volume(
@@ -500,6 +599,8 @@ impl BridgeActor {
                         }
                     }
                 }
+                // Route through optional PipeWire night-mode compressor sink when available
+                self.apply_night_compressor_routing(qh_active).await;
                 self.updated_at = Utc::now();
                 self.broadcast_status().await;
             }
@@ -509,6 +610,28 @@ impl BridgeActor {
                 reply,
             } => {
                 let res = self.handle_select_device(mac, auto_connect).await;
+                let _ = reply.send(res);
+                self.broadcast_status().await;
+            }
+            BridgeCommand::ListSpeakers(reply) => {
+                let _ = reply.send(self.config.speakers.clone());
+            }
+            BridgeCommand::UpsertSpeaker { profile, reply } => {
+                let res = self.handle_upsert_speaker(profile);
+                let _ = reply.send(res);
+                self.broadcast_status().await;
+            }
+            BridgeCommand::DeleteSpeaker { id, reply } => {
+                let res = self.handle_delete_speaker(&id);
+                let _ = reply.send(res);
+                self.broadcast_status().await;
+            }
+            BridgeCommand::SwitchSpeaker {
+                id,
+                auto_connect,
+                reply,
+            } => {
+                let res = self.handle_switch_speaker(&id, auto_connect).await;
                 let _ = reply.send(res);
                 self.broadcast_status().await;
             }
@@ -608,11 +731,124 @@ impl BridgeActor {
             warn!("Could not persist selected MAC to disk (continuing in memory): {err}");
         }
 
+        // Also register in multi-speaker list if not already present
+        if !self
+            .config
+            .speakers
+            .iter()
+            .any(|s| s.mac.eq_ignore_ascii_case(&upper))
+        {
+            let friendly_name = self
+                .bluez
+                .device_info()
+                .await
+                .ok()
+                .and_then(|d| d.name)
+                .unwrap_or_else(|| format!("Speaker ({upper})"));
+            self.config.speakers.push(SpeakerProfile {
+                id: slugify_speaker_id(&friendly_name),
+                name: friendly_name,
+                mac: upper.clone(),
+                wake_settle_ms: None,
+                default_volume_percent: None,
+            });
+            let _ = self.config.save_persisted_speakers(&self.config.speakers);
+        }
+
         self.set_state(BridgeState::Disconnected);
         if auto_connect {
             self.begin_connect();
         }
         Ok(())
+    }
+
+    fn handle_upsert_speaker(
+        &mut self,
+        mut profile: SpeakerProfile,
+    ) -> Result<Vec<SpeakerProfile>, String> {
+        if !is_valid_mac(&profile.mac) {
+            return Err(format!("invalid MAC address '{}'", profile.mac));
+        }
+        profile.mac = profile.mac.to_uppercase();
+        if profile.id.trim().is_empty() {
+            profile.id = slugify_speaker_id(&profile.name);
+        }
+        if let Some(existing) = self
+            .config
+            .speakers
+            .iter_mut()
+            .find(|s| s.id == profile.id || s.mac.eq_ignore_ascii_case(&profile.mac))
+        {
+            *existing = profile;
+        } else {
+            self.config.speakers.push(profile);
+        }
+        if let Err(err) = self.config.save_persisted_speakers(&self.config.speakers) {
+            warn!("Failed to persist speakers.json: {err}");
+        }
+        Ok(self.config.speakers.clone())
+    }
+
+    fn handle_delete_speaker(&mut self, id: &str) -> Result<Vec<SpeakerProfile>, String> {
+        let before = self.config.speakers.len();
+        self.config.speakers.retain(|s| s.id != id);
+        if self.config.speakers.len() == before {
+            return Err(format!("speaker '{id}' not found"));
+        }
+        if let Err(err) = self.config.save_persisted_speakers(&self.config.speakers) {
+            warn!("Failed to persist speakers.json: {err}");
+        }
+        Ok(self.config.speakers.clone())
+    }
+
+    async fn handle_switch_speaker(
+        &mut self,
+        id: &str,
+        auto_connect: bool,
+    ) -> Result<SpeakerProfile, String> {
+        let profile = self
+            .config
+            .speakers
+            .iter()
+            .find(|s| s.id == id || s.mac.eq_ignore_ascii_case(id))
+            .cloned()
+            .ok_or_else(|| format!("speaker profile '{id}' not found"))?;
+
+        if let Some(wake) = profile.wake_settle_ms {
+            self.config.bluetooth.wake_settle_ms = wake;
+        }
+        if let Some(vol) = profile.default_volume_percent {
+            self.volume_percent = Some(vol.min(100));
+        }
+
+        self.handle_select_device(profile.mac.clone(), auto_connect)
+            .await?;
+        Ok(profile)
+    }
+
+    async fn apply_night_compressor_routing(&mut self, qh_active: bool) {
+        let Some(drc_sink) = self.config.quiet_hours.compressor_sink.clone() else {
+            self.night_compressor_active = false;
+            return;
+        };
+        if qh_active {
+            if self.audio.sink_exists(&drc_sink).await.unwrap_or(false) {
+                info!(sink = %drc_sink, "Routing playback through Night-Mode Dynamic Range Compressor");
+                let _ = self.audio.set_default_sink(&drc_sink).await;
+                let _ = self.audio.move_all_streams_to_sink(&drc_sink).await;
+                self.night_compressor_active = true;
+            } else {
+                debug!(sink = %drc_sink, "Configured night compressor sink not found in PipeWire");
+                self.night_compressor_active = false;
+            }
+        } else if self.night_compressor_active {
+            self.night_compressor_active = false;
+            if let Some(sink) = &self.active_sink {
+                info!(sink = %sink.name, "Restoring direct Bluetooth sink after Quiet Hours");
+                let _ = self.audio.set_default_sink(&sink.name).await;
+                let _ = self.audio.move_all_streams_to_sink(&sink.name).await;
+            }
+        }
     }
 
     async fn handle_set_fallback(&mut self, enabled: bool) -> Result<(), String> {
@@ -1265,8 +1501,12 @@ mod tests {
                 start: "22:00".into(),
                 end: "07:00".into(),
                 max_volume_percent: 30,
+                compressor_sink: None,
             },
+            speakers: vec![],
             audio: AudioConfig::default(),
+            tts: crate::config::TtsConfig::default(),
+            avrcp: crate::config::AvrcpConfig::default(),
             watchdog: WatchdogConfig::default(),
             mqtt: MqttConfig::default(),
         }
@@ -1444,5 +1684,34 @@ mod tests {
             st.active_sink.as_ref().map(|s| s.name.as_str()),
             Some("alsa_output.usb-DAC.analog-stereo")
         );
+    }
+
+    #[tokio::test]
+    async fn multi_speaker_switch_updates_active_profile() {
+        let bluez = Arc::new(MockBluez::new(0));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(
+            test_config(60, vec![1]),
+            bluez,
+            audio,
+            Arc::new(BridgeMetrics::new()),
+        );
+
+        let list = handle
+            .upsert_speaker(SpeakerProfile {
+                id: "patio".into(),
+                name: "Patio JBL".into(),
+                mac: "11:22:33:44:55:66".into(),
+                wake_settle_ms: Some(1000),
+                default_volume_percent: Some(60),
+            })
+            .await
+            .unwrap();
+        assert_eq!(list.len(), 1);
+
+        let switched = handle.switch_speaker("patio".into(), false).await.unwrap();
+        assert_eq!(switched.mac, "11:22:33:44:55:66");
+        let st = handle.status().await.unwrap();
+        assert_eq!(st.active_speaker_id.as_deref(), Some("patio"));
     }
 }

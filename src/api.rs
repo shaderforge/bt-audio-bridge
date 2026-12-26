@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -13,10 +13,11 @@ use tracing::warn;
 use crate::audio::player::{generate_chime_wav, play_alert_audio, AudioSource};
 use crate::audio::AudioBackend;
 use crate::bluez::{BluezController, DiscoveredDevice};
-use crate::config::{Config, RuntimeSettings};
+use crate::config::{Config, RuntimeSettings, SpeakerProfile};
 use crate::diagnostics::{collect_diagnostics, DiagnosticsReport, LogBuffer};
 use crate::metrics::BridgeMetrics;
 use crate::state::{BridgeHandle, SourceEvent, StatusSnapshot};
+use crate::tts::synthesize_speech;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLE_CSS: &str = include_str!("../web/style.css");
@@ -83,6 +84,22 @@ pub struct PlayUrlRequest {
     pub duck_others: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SayRequest {
+    pub text: String,
+    #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default = "default_true")]
+    pub duck_others: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SwitchSpeakerRequest {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -111,7 +128,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/volume", post(post_volume))
         // HTTP / TTS Audio & Chime
         .route("/api/v1/play", post(post_play))
+        .route("/api/v1/say", post(post_say))
         .route("/api/v1/chime", post(post_chime))
+        // Multi-Speaker Profiles
+        .route("/api/v1/speakers", get(get_speakers).post(post_speaker))
+        .route("/api/v1/speakers/active", post(post_switch_speaker))
+        .route("/api/v1/speakers/{id}", delete(delete_speaker))
         // Live Settings & Diagnostics
         .route("/api/v1/settings", get(get_settings).post(post_settings))
         .route("/api/v1/diagnostics", get(get_diagnostics))
@@ -305,6 +327,80 @@ async fn post_play(
 
     state.metrics.inc_alert_played();
     Ok(Json(AckResponse { ok: true }))
+}
+
+async fn post_say(
+    State(state): State<AppState>,
+    Json(req): Json<SayRequest>,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    let tts_audio = synthesize_speech(&state.config.tts, &req.text, req.voice.as_deref())
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let sink = state
+        .bridge
+        .ensure_connected_sink()
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+
+    let source = if tts_audio.is_wav {
+        AudioSource::Wav(tts_audio.bytes)
+    } else {
+        AudioSource::Bytes(tts_audio.bytes)
+    };
+
+    play_alert_audio(
+        &state.config,
+        &state.audio,
+        &sink.name,
+        source,
+        req.duck_others,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    state.metrics.inc_alert_played();
+    Ok(Json(AckResponse { ok: true }))
+}
+
+async fn get_speakers(State(state): State<AppState>) -> Json<Vec<SpeakerProfile>> {
+    Json(state.bridge.list_speakers().await)
+}
+
+async fn post_speaker(
+    State(state): State<AppState>,
+    Json(profile): Json<SpeakerProfile>,
+) -> Result<Json<Vec<SpeakerProfile>>, (StatusCode, String)> {
+    let list = state
+        .bridge
+        .upsert_speaker(profile)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(list))
+}
+
+async fn delete_speaker(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<SpeakerProfile>>, (StatusCode, String)> {
+    let list = state
+        .bridge
+        .delete_speaker(id)
+        .await
+        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
+    Ok(Json(list))
+}
+
+async fn post_switch_speaker(
+    State(state): State<AppState>,
+    Json(req): Json<SwitchSpeakerRequest>,
+) -> Result<Json<SpeakerProfile>, (StatusCode, String)> {
+    let active = state
+        .bridge
+        .switch_speaker(req.id, req.auto_connect)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(active))
 }
 
 async fn post_chime(

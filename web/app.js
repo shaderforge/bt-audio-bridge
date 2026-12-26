@@ -64,6 +64,29 @@ function renderStatus(st) {
   badge.textContent = st.state;
   badge.className = `badge ${st.state}`;
 
+  const sigPill = $("signal-pill");
+  sigPill.classList.toggle("live", !!st.audio_flowing);
+  $("signal-label").textContent = st.audio_flowing ? "Audio Live" : "Idle";
+
+  $("tts-box").hidden = !st.tts_enabled;
+
+  const switcher = $("speaker-switcher");
+  const select = $("speaker-select");
+  if (st.speakers && st.speakers.length > 1) {
+    switcher.hidden = false;
+    const optsHtml = st.speakers
+      .map(
+        (sp) =>
+          `<option value="${escapeHtml(sp.id)}" ${sp.id === st.active_speaker_id ? "selected" : ""}>${escapeHtml(sp.name)} (${escapeHtml(sp.mac)})</option>`
+      )
+      .join("");
+    if (select.innerHTML !== optsHtml) {
+      select.innerHTML = optsHtml;
+    }
+  } else {
+    switcher.hidden = true;
+  }
+
   $("dev-name").textContent = st.device?.name || (currentTargetMac ? "Unknown" : "Not configured");
   $("dev-mac").textContent = currentTargetMac || "–";
   $("dev-rssi").textContent = st.device?.rssi != null ? `${st.device.rssi} dBm` : "–";
@@ -74,7 +97,7 @@ function renderStatus(st) {
   $("idle-countdown").textContent =
     st.idle_remaining_secs != null ? `${st.idle_remaining_secs}s` : "–";
   $("quiet-status").textContent = currentQuietActive
-    ? `Active (Max ${st.effective_max_volume}%)`
+    ? `Active (Max ${st.effective_max_volume}%${st.night_compressor_active ? " + DRC" : ""})`
     : "Off";
 
   if (st.volume_percent != null) {
@@ -361,6 +384,37 @@ $("play-form").onsubmit = async (e) => {
     $("play-msg").textContent = "Playback finished.";
   } catch (err) {
     $("play-msg").textContent = `Error: ${err.message}`;
+  }
+};
+
+$("say-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $("say-text").value.trim();
+  if (!text) return;
+  $("say-msg").textContent = "Synthesizing & speaking...";
+  try {
+    await api("/api/v1/say", {
+      method: "POST",
+      body: JSON.stringify({ text, duck_others: true }),
+    });
+    $("say-msg").textContent = "Announcement spoken.";
+    $("say-text").value = "";
+  } catch (err) {
+    $("say-msg").textContent = `TTS error: ${err.message}`;
+  }
+};
+
+$("speaker-select").onchange = async (e) => {
+  const id = e.target.value;
+  if (!id) return;
+  $("bt-msg").textContent = `Switching speaker to ${id}...`;
+  try {
+    await api("/api/v1/speakers/active", {
+      method: "POST",
+      body: JSON.stringify({ id, auto_connect: true }),
+    });
+  } catch (err) {
+    $("bt-msg").textContent = `Switch failed: ${err.message}`;
   }
 };
 

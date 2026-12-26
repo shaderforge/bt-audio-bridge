@@ -48,6 +48,31 @@ enabled = true
 start = "22:00"
 end = "07:00"
 max_volume_percent = 35
+# Optionaler PipeWire Night-Mode-Compressor-Sink (siehe host-setup/52-night-compressor.conf)
+# compressor_sink = "night_drc_sink"
+
+# Optionale Multi-Speaker-Profile (lassen sich auch direkt im Web-UI verwalten & umschalten)
+# [[speakers]]
+# id = "living-room"
+# name = "Living Room Soundbar"
+# mac = "AA:BB:CC:DD:EE:FF"
+# wake_settle_ms = 2500
+# default_volume_percent = 100
+
+[tts]
+# Eingebauter POST /api/v1/say Endpoint für Sprachdurchsagen (Piper HTTP oder OpenAI-kompatibel)
+enabled = false
+provider = "piper"
+endpoint = "http://127.0.0.1:5000"
+# voice = "de_DE-thorsten-medium"
+# model = "tts-1"
+# api_key = ""
+
+[avrcp]
+# Fernbedienungs-Tasten (Play/Pause/Next/Prev) der Soundbar abfangen und per MQTT / Webhook weiterleiten
+enabled = true
+# webhook_url = "http://homeassistant.local:8123/api/webhook/soundbar_avrcp"
+# bearer_token = ""
 
 [audio]
 # Wie lange nach BlueZ Connect gewartet wird, bis PipeWire/PulseAudio den Sink anlegt
