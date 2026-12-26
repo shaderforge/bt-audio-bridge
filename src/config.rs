@@ -42,6 +42,8 @@ pub struct Config {
     pub watchdog: WatchdogConfig,
     #[serde(default)]
     pub mqtt: MqttConfig,
+    #[serde(default)]
+    pub music_assistant: MusicAssistantConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -171,6 +173,10 @@ pub struct BehaviorConfig {
     #[serde(default = "default_true")]
     pub enforce_a2dp_profile: bool,
     pub default_volume_percent: Option<u8>,
+    /// When true, reads & writes the speaker's real AVRCP hardware volume (`MediaTransport1.Volume`)
+    /// directly via BlueZ D-Bus without overwriting it on connect, keeping PipeWire at 100% unity gain.
+    #[serde(default = "default_true")]
+    pub hardware_volume_sync: bool,
     #[serde(default = "default_duck_volume_percent")]
     pub duck_volume_percent: u8,
     #[serde(default = "default_tts_wake_padding_ms")]
@@ -183,7 +189,8 @@ impl Default for BehaviorConfig {
             idle_timeout_secs: default_idle_timeout_secs(),
             prewarm_on_session_connect: true,
             enforce_a2dp_profile: true,
-            default_volume_percent: Some(35),
+            default_volume_percent: None,
+            hardware_volume_sync: true,
             duck_volume_percent: default_duck_volume_percent(),
             tts_wake_padding_ms: default_tts_wake_padding_ms(),
         }
@@ -306,6 +313,29 @@ impl Default for MqttConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MusicAssistantConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ma_url")]
+    pub url: String,
+    #[serde(default)]
+    pub player_id: String,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+impl Default for MusicAssistantConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: default_ma_url(),
+            player_id: String::new(),
+            token: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedDevice {
     device_mac: String,
@@ -319,11 +349,15 @@ pub struct RuntimeSettings {
     pub prewarm_on_session_connect: bool,
     pub enforce_a2dp_profile: bool,
     pub default_volume_percent: Option<u8>,
+    #[serde(default = "default_true")]
+    pub hardware_volume_sync: bool,
     pub duck_volume_percent: u8,
     pub tts_wake_padding_ms: u64,
     #[serde(default)]
     pub fallback_sink: Option<String>,
     pub quiet_hours: QuietHoursConfig,
+    #[serde(default)]
+    pub music_assistant: MusicAssistantConfig,
 }
 
 impl RuntimeSettings {
@@ -437,6 +471,9 @@ fn default_tts_provider() -> String {
 }
 fn default_tts_endpoint() -> String {
     "http://127.0.0.1:5000".to_string()
+}
+fn default_ma_url() -> String {
+    "http://127.0.0.1:8095".to_string()
 }
 fn default_true() -> bool {
     true
@@ -597,10 +634,12 @@ impl Config {
             prewarm_on_session_connect: self.behavior.prewarm_on_session_connect,
             enforce_a2dp_profile: self.behavior.enforce_a2dp_profile,
             default_volume_percent: self.behavior.default_volume_percent,
+            hardware_volume_sync: self.behavior.hardware_volume_sync,
             duck_volume_percent: self.behavior.duck_volume_percent,
             tts_wake_padding_ms: self.behavior.tts_wake_padding_ms,
             fallback_sink: self.audio.fallback_sink.clone(),
             quiet_hours: self.quiet_hours.clone(),
+            music_assistant: self.music_assistant.clone(),
         }
     }
 
@@ -610,6 +649,7 @@ impl Config {
         self.behavior.prewarm_on_session_connect = settings.prewarm_on_session_connect;
         self.behavior.enforce_a2dp_profile = settings.enforce_a2dp_profile;
         self.behavior.default_volume_percent = settings.default_volume_percent;
+        self.behavior.hardware_volume_sync = settings.hardware_volume_sync;
         self.behavior.duck_volume_percent = settings.duck_volume_percent;
         self.behavior.tts_wake_padding_ms = settings.tts_wake_padding_ms;
         self.audio.fallback_sink = settings
@@ -619,6 +659,18 @@ impl Config {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         self.quiet_hours = settings.quiet_hours.clone();
+        self.music_assistant = MusicAssistantConfig {
+            enabled: settings.music_assistant.enabled,
+            url: settings.music_assistant.url.trim().to_string(),
+            player_id: settings.music_assistant.player_id.trim().to_string(),
+            token: settings
+                .music_assistant
+                .token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
     }
 
     pub fn load_persisted_settings(&self) -> Option<RuntimeSettings> {

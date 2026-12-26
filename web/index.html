@@ -171,6 +171,10 @@
               <input type="checkbox" id="set-a2dp">
               Enforce A2DP sink profile on connect
             </label>
+            <label class="checkbox">
+              <input type="checkbox" id="set-hw-vol">
+              Sync speaker AVRCP hardware volume (keep PipeWire at 100%)
+            </label>
           </div>
 
           <h3 class="full-span">Quiet Hours (Night Mode Volume Cap)</h3>
@@ -191,6 +195,26 @@
           <label class="field">
             <span>Max Volume during Quiet Hours (%)</span>
             <input type="number" id="set-qh-max" min="0" max="100" required>
+          </label>
+
+          <h3 class="full-span">Music Assistant Volume Sync (Spotify Connect)</h3>
+          <div class="field checks">
+            <label class="checkbox">
+              <input type="checkbox" id="set-ma-enabled">
+              Push speaker hardware volume to Music Assistant
+            </label>
+          </div>
+          <label class="field">
+            <span>Music Assistant URL</span>
+            <input type="url" id="set-ma-url" placeholder="http://127.0.0.1:8095">
+          </label>
+          <label class="field">
+            <span>Music Assistant Player ID</span>
+            <input type="text" id="set-ma-player" placeholder="e.g. pl_airplay_soundbar">
+          </label>
+          <label class="field">
+            <span>Long-Lived Access Token</span>
+            <input type="password" id="set-ma-token" autocomplete="off" placeholder="Paste MA Long-Lived Access Token">
           </label>
 
           <div class="full-span actions">

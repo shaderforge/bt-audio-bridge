@@ -34,9 +34,11 @@ idle_timeout_secs = 300
 prewarm_on_session_connect = true
 # Nach jedem Connect sicherstellen, dass das A2DP-Profil (statt HFP/Headset) aktiv ist
 enforce_a2dp_profile = true
-# Optionale Start-Lautstärke beim Verbinden in Prozent (100 = 0 dB Line-Level;
-# Lautstärke dann bequem über Spotify/AirPlay/Soundbar regeln)
-default_volume_percent = 100
+# Optionale Start-Lautstärke beim Verbinden in Prozent (nur relevant, wenn hardware_volume_sync = false)
+# default_volume_percent = 35
+# Liest und steuert die echte Hardware-Lautstärke der Soundbar per BlueZ AVRCP
+# (ohne sie beim Verbinden zu überschreiben; PipeWire bleibt auf 100% / 0 dB)
+hardware_volume_sync = true
 # Lautstärke (Prozent), auf die laufende Musik während einer TTS-/Alert-Durchsage abgesenkt wird
 duck_volume_percent = 20
 # Stille-Vorlauf (Millisekunden) vor kurzen HTTP/TTS-Clips
@@ -102,3 +104,12 @@ client_id = "bt-audio-bridge"
 topic_prefix = "bt_audio_bridge"
 discovery_prefix = "homeassistant"
 device_name = "Teufel Soundbar Bridge"
+
+[music_assistant]
+# Optional: Synchronisiert die aktuelle Soundbar-Hardware-Lautstärke zurück an Music Assistant
+# (damit der Spotify-Connect-Regler sofort die echte Lautstärke anzeigt und lauter/leiser klappt)
+enabled = false
+url = "http://127.0.0.1:8095"
+player_id = ""
+# Long-Lived Access Token aus Music Assistant (Settings -> Profile -> Access Tokens)
+# token = ""

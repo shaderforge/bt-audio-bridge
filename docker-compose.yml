@@ -73,6 +73,7 @@ services:
       - /run/avahi-daemon/socket:/run/avahi-daemon/socket
       - ./shairport-sync.conf:/etc/shairport-sync.conf:ro
       - ./hooks/notify-bridge.sh:/usr/local/bin/notify-bridge.sh:ro
+      - ./hooks/notify-volume.sh:/usr/local/bin/notify-volume.sh:ro
     depends_on:
       - bt-audio-bridge
 

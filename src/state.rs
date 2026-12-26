@@ -110,6 +110,7 @@ enum BridgeCommand {
     },
     SetVolume {
         percent: u8,
+        source: Option<String>,
         reply: oneshot::Sender<Result<u8, String>>,
     },
     EnsureConnectedSink {
@@ -250,11 +251,22 @@ impl BridgeHandle {
     }
 
     /// Sets volume (clamped by Quiet Hours if active) and returns the applied percentage.
+    #[allow(dead_code)]
     pub async fn set_volume(&self, percent: u8) -> Result<u8, String> {
+        self.set_volume_from(percent, None).await
+    }
+
+    /// Sets volume with an optional origin tag (e.g. `"airplay"`) to prevent feedback echo loops.
+    pub async fn set_volume_from(
+        &self,
+        percent: u8,
+        source: Option<String>,
+    ) -> Result<u8, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(BridgeCommand::SetVolume {
                 percent: percent.min(100),
+                source,
                 reply: reply_tx,
             })
             .await
@@ -356,6 +368,8 @@ pub fn spawn_bridge_actor(
         idle_deadline: None,
         idle_target: None,
         backoff_deadline: None,
+        last_avrcp_write: None,
+        last_ma_push: None,
         updated_at: Utc::now(),
     };
 
@@ -390,6 +404,8 @@ struct BridgeActor {
     idle_deadline: Option<Pin<Box<Sleep>>>,
     idle_target: Option<Instant>,
     backoff_deadline: Option<Pin<Box<Sleep>>>,
+    last_avrcp_write: Option<(u8, Instant)>,
+    last_ma_push: Option<(u8, Instant)>,
     updated_at: DateTime<Utc>,
 }
 
@@ -405,6 +421,7 @@ impl BridgeActor {
                         self.active_sink = Some(sink);
                     }
                     self.active_codec = self.audio.get_active_codec().await.ok().flatten();
+                    self.sync_hardware_volume_from_speaker().await;
                     self.set_state(BridgeState::IdleWait);
                     self.start_idle_timer();
                     self.broadcast_status().await;
@@ -585,7 +602,7 @@ impl BridgeActor {
                     &self.config.quiet_hours,
                     self.quiet_hours_override,
                 );
-                // Immediately clamp current sink volume if Quiet Hours is now active
+                // Immediately clamp current volume if Quiet Hours is now active
                 if let Some(current_vol) = self.volume_percent {
                     let clamped = quiet_hours::clamp_volume(
                         current_vol,
@@ -593,10 +610,7 @@ impl BridgeActor {
                         self.quiet_hours_override,
                     );
                     if clamped != current_vol {
-                        self.volume_percent = Some(clamped);
-                        if let Some(sink) = &self.active_sink {
-                            let _ = self.audio.set_sink_volume(&sink.name, clamped).await;
-                        }
+                        let _ = self.apply_volume(clamped, None).await;
                     }
                 }
                 // Route through optional PipeWire night-mode compressor sink when available
@@ -635,7 +649,11 @@ impl BridgeActor {
                 let _ = reply.send(res);
                 self.broadcast_status().await;
             }
-            BridgeCommand::SetVolume { percent, reply } => {
+            BridgeCommand::SetVolume {
+                percent,
+                source,
+                reply,
+            } => {
                 let clamped = quiet_hours::clamp_volume(
                     percent,
                     &self.config.quiet_hours,
@@ -644,16 +662,7 @@ impl BridgeActor {
                 if clamped != percent {
                     info!(requested = percent, clamped, "Clamped volume due to Quiet Hours");
                 }
-                self.volume_percent = Some(clamped);
-                let res = if let Some(sink) = &self.active_sink {
-                    self.audio
-                        .set_sink_volume(&sink.name, clamped)
-                        .await
-                        .map(|_| clamped)
-                        .map_err(|e| e.to_string())
-                } else {
-                    Ok(clamped)
-                };
+                let res = self.apply_volume(clamped, source.as_deref()).await;
                 self.updated_at = Utc::now();
                 let _ = reply.send(res);
                 self.broadcast_status().await;
@@ -1061,11 +1070,134 @@ impl BridgeActor {
                         self.active_sink = Some(sink);
                     }
                     self.active_codec = self.audio.get_active_codec().await.ok().flatten();
+                    self.sync_hardware_volume_from_speaker().await;
                     self.set_state(BridgeState::IdleWait);
                     self.start_idle_timer();
                 }
             }
+            BluezConnectionEvent::HardwareVolumeChanged(pct) => {
+                if !self.config.behavior.hardware_volume_sync || self.fallback_active {
+                    return;
+                }
+                if let Some((last_pct, ts)) = self.last_avrcp_write {
+                    if ts.elapsed() < Duration::from_millis(1500) && last_pct.abs_diff(pct) <= 1 {
+                        debug!(pct, last_pct, "Ignoring AVRCP hardware volume echo");
+                        return;
+                    }
+                }
+                let clamped = quiet_hours::clamp_volume(
+                    pct,
+                    &self.config.quiet_hours,
+                    self.quiet_hours_override,
+                );
+                info!(
+                    hardware_percent = pct,
+                    applied_percent = clamped,
+                    "Adopted speaker AVRCP hardware volume"
+                );
+                self.volume_percent = Some(clamped);
+                if clamped != pct {
+                    if let Ok(true) = self.bluez.set_avrcp_volume(clamped).await {
+                        self.last_avrcp_write = Some((clamped, Instant::now()));
+                    }
+                }
+                self.push_volume_to_ma(clamped);
+                self.updated_at = Utc::now();
+            }
         }
+    }
+
+    fn push_volume_to_ma(&mut self, percent: u8) {
+        if self.config.music_assistant.enabled {
+            self.last_ma_push = Some((percent, Instant::now()));
+            crate::music_assistant::spawn_push_volume(&self.config.music_assistant, percent);
+        }
+    }
+
+    async fn sync_hardware_volume_from_speaker(&mut self) {
+        if !self.config.behavior.hardware_volume_sync || self.fallback_active {
+            return;
+        }
+        // Keep PipeWire digital output at 100% unity gain when AVRCP controls hardware volume
+        if let Some(sink) = &self.active_sink {
+            let _ = self.audio.set_sink_volume(&sink.name, 100).await;
+        }
+        match self.bluez.get_avrcp_volume().await {
+            Ok(Some(hw_pct)) => {
+                let clamped = quiet_hours::clamp_volume(
+                    hw_pct,
+                    &self.config.quiet_hours,
+                    self.quiet_hours_override,
+                );
+                info!(
+                    hardware_percent = hw_pct,
+                    applied_percent = clamped,
+                    "Adopted current speaker hardware volume on connect"
+                );
+                self.volume_percent = Some(clamped);
+                if clamped != hw_pct {
+                    if let Ok(true) = self.bluez.set_avrcp_volume(clamped).await {
+                        self.last_avrcp_write = Some((clamped, Instant::now()));
+                    }
+                }
+                self.push_volume_to_ma(clamped);
+            }
+            Ok(None) => {
+                debug!("Speaker did not report AVRCP hardware volume yet");
+            }
+            Err(err) => {
+                debug!("Could not read AVRCP hardware volume: {err}");
+            }
+        }
+    }
+
+    async fn apply_volume(&mut self, clamped: u8, source: Option<&str>) -> Result<u8, String> {
+        if source == Some("airplay") {
+            if let Some((last_pct, ts)) = self.last_ma_push {
+                if ts.elapsed() < Duration::from_secs(3) && last_pct.abs_diff(clamped) <= 1 {
+                    debug!(
+                        clamped,
+                        last_pct,
+                        "Ignoring AirPlay volume echo triggered by Music Assistant sync"
+                    );
+                    return Ok(self.volume_percent.unwrap_or(clamped));
+                }
+            }
+        }
+
+        self.volume_percent = Some(clamped);
+
+        if self.config.behavior.hardware_volume_sync && !self.fallback_active {
+            match self.bluez.set_avrcp_volume(clamped).await {
+                Ok(true) => {
+                    self.last_avrcp_write = Some((clamped, Instant::now()));
+                    if let Some(sink) = &self.active_sink {
+                        let _ = self.audio.set_sink_volume(&sink.name, 100).await;
+                    }
+                    if source != Some("airplay") {
+                        self.push_volume_to_ma(clamped);
+                    }
+                    return Ok(clamped);
+                }
+                Ok(false) => {
+                    debug!("AVRCP hardware volume unavailable; falling back to PipeWire sink volume");
+                }
+                Err(err) => {
+                    warn!("AVRCP hardware volume write failed ({err}); falling back to PipeWire sink volume");
+                }
+            }
+        }
+
+        if let Some(sink) = &self.active_sink {
+            self.audio
+                .set_sink_volume(&sink.name, clamped)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if source != Some("airplay") {
+            self.push_volume_to_ma(clamped);
+        }
+        Ok(clamped)
     }
 
     async fn handle_manual_connect(&mut self) {
@@ -1136,9 +1268,14 @@ impl BridgeActor {
         let audio = Arc::clone(&self.audio);
         let cmd_tx = self.cmd_tx.clone();
         let enforce_a2dp = self.config.behavior.enforce_a2dp_profile;
-        let clamped_vol = self.volume_percent.map(|v| {
-            quiet_hours::clamp_volume(v, &self.config.quiet_hours, self.quiet_hours_override)
-        });
+        let hardware_volume_sync = self.config.behavior.hardware_volume_sync;
+        let clamped_vol = if hardware_volume_sync {
+            None
+        } else {
+            self.volume_percent.map(|v| {
+                quiet_hours::clamp_volume(v, &self.config.quiet_hours, self.quiet_hours_override)
+            })
+        };
         let wake_settle_ms = self.config.bluetooth.wake_settle_ms;
         let wake_webhook = self.config.bluetooth.wake_webhook.clone();
 
@@ -1147,6 +1284,7 @@ impl BridgeActor {
                 bluez,
                 audio,
                 enforce_a2dp,
+                hardware_volume_sync,
                 clamped_vol,
                 wake_settle_ms,
                 wake_webhook,
@@ -1179,6 +1317,7 @@ impl BridgeActor {
                 self.retry_attempt = 0;
                 self.consecutive_failures = 0;
                 self.metrics.inc_connect();
+                self.sync_hardware_volume_from_speaker().await;
                 self.notify_connect_waiters(Ok(sink));
                 if self.active_sources.is_empty() {
                     self.set_state(BridgeState::IdleWait);
@@ -1275,6 +1414,7 @@ async fn execute_connect_pipeline(
     bluez: Arc<dyn BluezController>,
     audio: Arc<dyn AudioBackend>,
     enforce_a2dp: bool,
+    hardware_volume_sync: bool,
     default_volume: Option<u8>,
     wake_settle_ms: u64,
     wake_webhook: Option<WakeWebhookConfig>,
@@ -1298,7 +1438,11 @@ async fn execute_connect_pipeline(
         warn!("Failed to set default sink '{}': {err}", sink.name);
     }
 
-    if let Some(vol) = default_volume {
+    if hardware_volume_sync {
+        if let Err(err) = audio.set_sink_volume(&sink.name, 100).await {
+            warn!("Failed to set unity PipeWire sink volume 100%: {err}");
+        }
+    } else if let Some(vol) = default_volume {
         if let Err(err) = audio.set_sink_volume(&sink.name, vol).await {
             warn!("Failed to set default volume {vol}%: {err}");
         }
@@ -1493,6 +1637,7 @@ mod tests {
                 prewarm_on_session_connect: true,
                 enforce_a2dp_profile: true,
                 default_volume_percent: Some(35),
+                hardware_volume_sync: true,
                 duck_volume_percent: 20,
                 tts_wake_padding_ms: 0,
             },
@@ -1509,6 +1654,7 @@ mod tests {
             avrcp: crate::config::AvrcpConfig::default(),
             watchdog: WatchdogConfig::default(),
             mqtt: MqttConfig::default(),
+            music_assistant: crate::config::MusicAssistantConfig::default(),
         }
     }
 

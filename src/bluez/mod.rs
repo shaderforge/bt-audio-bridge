@@ -38,11 +38,25 @@ pub struct DiscoveredDevice {
     pub rssi: Option<i16>,
 }
 
-/// Event emitted when BlueZ reports a connection state change on the target device.
+/// Event emitted when BlueZ reports a connection or AVRCP hardware volume change on the target device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BluezConnectionEvent {
     Connected,
     Disconnected,
+    /// Speaker reported a new AVRCP Absolute Volume (0..=100%).
+    HardwareVolumeChanged(u8),
+}
+
+/// Converts a BlueZ AVRCP `MediaTransport1.Volume` value (`0..=127`) to a percentage (`0..=100`).
+pub fn avrcp_to_percent(raw: u16) -> u8 {
+    let clamped = raw.min(127) as f32;
+    ((clamped / 127.0) * 100.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// Converts a percentage (`0..=100`) to a BlueZ AVRCP `MediaTransport1.Volume` value (`0..=127`).
+pub fn percent_to_avrcp(percent: u8) -> u16 {
+    let clamped = percent.min(100) as f32;
+    ((clamped / 100.0) * 127.0).round().clamp(0.0, 127.0) as u16
 }
 
 #[async_trait]
@@ -51,11 +65,23 @@ pub trait BluezController: Send + Sync {
     async fn disconnect(&self) -> Result<(), BluezError>;
     async fn is_connected(&self) -> Result<bool, BluezError>;
     async fn device_info(&self) -> Result<DeviceInfo, BluezError>;
-    /// Starts watching BlueZ `PropertiesChanged` signals and forwards connection changes.
+    /// Starts watching BlueZ `PropertiesChanged` signals and forwards connection & volume changes.
     async fn start_event_watcher(
         &self,
         tx: mpsc::Sender<BluezConnectionEvent>,
     ) -> Result<(), BluezError>;
+
+    /// Reads the speaker's current AVRCP hardware volume (`0..=100%`) via `org.bluez.MediaTransport1`,
+    /// returning `Ok(None)` if the speaker or transport does not expose AVRCP Absolute Volume.
+    async fn get_avrcp_volume(&self) -> Result<Option<u8>, BluezError> {
+        Ok(None)
+    }
+
+    /// Sets the speaker's AVRCP hardware volume (`0..=100%`) via `org.bluez.MediaTransport1`.
+    /// Returns `Ok(true)` if applied in hardware, or `Ok(false)` if unsupported (caller should fall back to software/sink volume).
+    async fn set_avrcp_volume(&self, _percent: u8) -> Result<bool, BluezError> {
+        Ok(false)
+    }
 
     /// Enables or disables Bluetooth discovery on the configured adapter.
     async fn set_discovery(&self, enabled: bool) -> Result<(), BluezError>;
@@ -70,4 +96,22 @@ pub trait BluezController: Send + Sync {
     /// Returns the currently configured target speaker MAC, if any.
     #[allow(dead_code)]
     async fn target_mac(&self) -> Option<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_avrcp_volume_both_ways() {
+        assert_eq!(avrcp_to_percent(0), 0);
+        assert_eq!(avrcp_to_percent(64), 50);
+        assert_eq!(avrcp_to_percent(127), 100);
+        assert_eq!(avrcp_to_percent(200), 100);
+
+        assert_eq!(percent_to_avrcp(0), 0);
+        assert_eq!(percent_to_avrcp(50), 64);
+        assert_eq!(percent_to_avrcp(100), 127);
+        assert_eq!(percent_to_avrcp(120), 127);
+    }
 }

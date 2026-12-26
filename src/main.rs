@@ -6,6 +6,7 @@ mod config;
 mod diagnostics;
 mod metrics;
 mod mqtt;
+mod music_assistant;
 mod quiet_hours;
 mod state;
 mod tts;

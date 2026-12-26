@@ -46,6 +46,9 @@ pub struct FallbackRequest {
 #[derive(Debug, Deserialize)]
 pub struct VolumeRequest {
     pub percent: u8,
+    /// Optional origin tag (e.g. `"airplay"`, `"mqtt"`, `"ui"`) used to prevent echo loops.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,7 +278,7 @@ async fn post_volume(
 ) -> Result<Json<VolumeResponse>, (StatusCode, String)> {
     let applied_percent = state
         .bridge
-        .set_volume(req.percent)
+        .set_volume_from(req.percent, req.source)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     Ok(Json(VolumeResponse {

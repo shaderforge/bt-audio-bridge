@@ -226,10 +226,16 @@ async function loadSettings() {
     $("set-fallback-sink").value = s.fallback_sink || "";
     $("set-prewarm").checked = !!s.prewarm_on_session_connect;
     $("set-a2dp").checked = !!s.enforce_a2dp_profile;
+    $("set-hw-vol").checked = s.hardware_volume_sync !== false;
     $("set-qh-enabled").checked = !!s.quiet_hours.enabled;
     $("set-qh-start").value = s.quiet_hours.start;
     $("set-qh-end").value = s.quiet_hours.end;
     $("set-qh-max").value = s.quiet_hours.max_volume_percent;
+    const ma = s.music_assistant || {};
+    $("set-ma-enabled").checked = !!ma.enabled;
+    $("set-ma-url").value = ma.url || "http://127.0.0.1:8095";
+    $("set-ma-player").value = ma.player_id || "";
+    $("set-ma-token").value = ma.token || "";
     $("settings-msg").textContent = "";
   } catch (err) {
     $("settings-msg").textContent = `Failed to load settings: ${err.message}`;
@@ -245,6 +251,7 @@ $("settings-form").onsubmit = async (e) => {
     prewarm_on_session_connect: $("set-prewarm").checked,
     enforce_a2dp_profile: $("set-a2dp").checked,
     default_volume_percent: defVolRaw === "" ? null : Number(defVolRaw),
+    hardware_volume_sync: $("set-hw-vol").checked,
     duck_volume_percent: Number($("set-duck-vol").value),
     tts_wake_padding_ms: Number($("set-tts-pad").value),
     fallback_sink: $("set-fallback-sink").value.trim() || null,
@@ -253,6 +260,12 @@ $("settings-form").onsubmit = async (e) => {
       start: $("set-qh-start").value.trim(),
       end: $("set-qh-end").value.trim(),
       max_volume_percent: Number($("set-qh-max").value),
+    },
+    music_assistant: {
+      enabled: $("set-ma-enabled").checked,
+      url: $("set-ma-url").value.trim() || "http://127.0.0.1:8095",
+      player_id: $("set-ma-player").value.trim(),
+      token: $("set-ma-token").value.trim() || null,
     },
   };
   try {

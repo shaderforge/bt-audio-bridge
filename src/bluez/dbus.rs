@@ -7,9 +7,12 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zbus::fdo::ObjectManagerProxy;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
-use zbus::Connection;
+use zbus::{Connection, MatchRule, MessageStream};
 
-use super::{BluezConnectionEvent, BluezController, BluezError, DeviceInfo, DiscoveredDevice};
+use super::{
+    avrcp_to_percent, percent_to_avrcp, BluezConnectionEvent, BluezController, BluezError,
+    DeviceInfo, DiscoveredDevice,
+};
 use crate::config::{bluez_device_path_for, is_valid_mac, Config};
 
 const AGENT_PATH: &str = "/org/btbridge/agent";
@@ -109,6 +112,15 @@ trait Adapter1 {
     fn set_powered(&self, value: bool) -> zbus::Result<()>;
 }
 
+#[zbus::proxy(interface = "org.bluez.MediaTransport1", default_service = "org.bluez")]
+trait MediaTransport1 {
+    #[zbus(property)]
+    fn volume(&self) -> zbus::Result<u16>;
+
+    #[zbus(property)]
+    fn set_volume(&self, value: u16) -> zbus::Result<()>;
+}
+
 struct TargetDevice {
     mac: String,
     path: OwnedObjectPath,
@@ -206,16 +218,81 @@ impl DbusBluezController {
 
         let conn = self.conn.clone();
         let handle = tokio::spawn(async move {
+            let device_prefix = format!("{}/", path.as_str());
+            let conn_for_vol = conn.clone();
+            let tx_for_vol = tx.clone();
+
+            // Sub-task: watch AVRCP MediaTransport1.Volume changes for this device
+            let vol_task = tokio::spawn(async move {
+                let rule = match MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender("org.bluez")
+                    .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                    .and_then(|b| b.member("PropertiesChanged"))
+                    .map(|b| b.build())
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        warn!("Failed to build MediaTransport1 match rule: {err}");
+                        return;
+                    }
+                };
+
+                let mut stream = match MessageStream::for_match_rule(rule, &conn_for_vol, Some(32)).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!("Failed to subscribe to MediaTransport1 volume signals: {err}");
+                        return;
+                    }
+                };
+
+                debug!(prefix = %device_prefix, "Subscribed to BlueZ MediaTransport1 AVRCP volume changes");
+                while let Some(msg) = stream.next().await {
+                    let Ok(msg) = msg else { continue };
+                    let Some(msg_path) = msg.header().path().map(|p| p.to_string()) else {
+                        continue;
+                    };
+                    if !msg_path.starts_with(&device_prefix) {
+                        continue;
+                    }
+                    let Ok((iface, changed, _invalidated)): Result<
+                        (
+                            String,
+                            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+                            Vec<String>,
+                        ),
+                        _,
+                    > = msg.body().deserialize()
+                    else {
+                        continue;
+                    };
+                    if iface != "org.bluez.MediaTransport1" {
+                        continue;
+                    }
+                    if let Some(vol_val) = changed.get("Volume") {
+                        if let Ok(raw_vol) = u16::try_from(vol_val.clone()) {
+                            let pct = avrcp_to_percent(raw_vol);
+                            debug!(raw_vol, pct, path = %msg_path, "BlueZ AVRCP hardware volume changed");
+                            let _ = tx_for_vol
+                                .send(BluezConnectionEvent::HardwareVolumeChanged(pct))
+                                .await;
+                        }
+                    }
+                }
+            });
+
             let proxy = match Device1Proxy::builder(&conn).path(path.clone()) {
                 Ok(builder) => match builder.build().await {
                     Ok(p) => p,
                     Err(err) => {
                         warn!(path = %path, "Failed to build BlueZ watcher proxy: {err}");
+                        vol_task.abort();
                         return;
                     }
                 },
                 Err(err) => {
                     warn!(path = %path, "Invalid BlueZ device path for watcher: {err}");
+                    vol_task.abort();
                     return;
                 }
             };
@@ -235,10 +312,59 @@ impl DbusBluezController {
                     }
                 }
             }
+            vol_task.abort();
             warn!("BlueZ PropertiesChanged stream ended");
         });
 
         *task_guard = Some(handle);
+    }
+
+    async fn find_media_transport_path(
+        &self,
+        device_path: &str,
+    ) -> Result<Option<(OwnedObjectPath, Option<u16>)>, BluezError> {
+        let om = ObjectManagerProxy::builder(&self.conn)
+            .destination("org.bluez")
+            .map_err(|e| BluezError::Dbus(e.to_string()))?
+            .path("/")
+            .map_err(|e| BluezError::Dbus(e.to_string()))?
+            .build()
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+        let objects = om
+            .get_managed_objects()
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+        let prefix = format!("{device_path}/");
+        let mut fallback: Option<(OwnedObjectPath, Option<u16>)> = None;
+
+        for (path, interfaces) in objects {
+            if !path.as_str().starts_with(&prefix) {
+                continue;
+            }
+            let Some((_, props)) = interfaces
+                .iter()
+                .find(|(iface, _)| iface.as_str() == "org.bluez.MediaTransport1")
+            else {
+                continue;
+            };
+            let state = props
+                .get("State")
+                .and_then(|v| String::try_from(v.clone()).ok())
+                .unwrap_or_default();
+            let vol = props
+                .get("Volume")
+                .and_then(|v| u16::try_from(v.clone()).ok());
+            if state == "active" && vol.is_some() {
+                return Ok(Some((path, vol)));
+            }
+            if vol.is_some() && fallback.is_none() {
+                fallback = Some((path, vol));
+            }
+        }
+        Ok(fallback)
     }
 }
 
@@ -329,6 +455,44 @@ impl BluezController for DbusBluezController {
         *self.watcher_tx.write().await = Some(tx);
         self.restart_watcher_if_ready().await;
         Ok(())
+    }
+
+    async fn get_avrcp_volume(&self) -> Result<Option<u8>, BluezError> {
+        let (_mac, path) = match self.current_target_path().await {
+            Ok(v) => v,
+            Err(BluezError::NotConfigured) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some((_transport_path, maybe_vol)) =
+            self.find_media_transport_path(path.as_str()).await?
+        else {
+            return Ok(None);
+        };
+        Ok(maybe_vol.map(avrcp_to_percent))
+    }
+
+    async fn set_avrcp_volume(&self, percent: u8) -> Result<bool, BluezError> {
+        let (_mac, path) = match self.current_target_path().await {
+            Ok(v) => v,
+            Err(BluezError::NotConfigured) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let Some((transport_path, _)) = self.find_media_transport_path(path.as_str()).await? else {
+            return Ok(false);
+        };
+        let proxy = MediaTransport1Proxy::builder(&self.conn)
+            .path(transport_path.as_ref())
+            .map_err(|e| BluezError::Dbus(e.to_string()))?
+            .build()
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+        let raw = percent_to_avrcp(percent);
+        proxy
+            .set_volume(raw)
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+        debug!(percent, raw, path = %transport_path, "Updated BlueZ AVRCP hardware volume");
+        Ok(true)
     }
 
     async fn set_discovery(&self, enabled: bool) -> Result<(), BluezError> {
