@@ -637,8 +637,29 @@ impl BridgeActor {
 
     async fn handle_bluez_event(&mut self, ev: BluezConnectionEvent) {
         match ev {
-            BluezConnectionEvent::Disconnected => {
-                if matches!(self.state, BridgeState::Connected | BridgeState::IdleWait) {
+            BluezConnectionEvent::Disconnected => match self.state {
+                BridgeState::Connected if !self.active_sources.is_empty() => {
+                    warn!(
+                        sources = ?self.active_sources,
+                        "Unexpected Bluetooth disconnect during active playback; scheduling auto-reconnect"
+                    );
+                    self.cancel_idle_timer();
+                    self.cancel_backoff_timer();
+                    self.active_sink = None;
+                    self.active_codec = None;
+                    let wait_secs = self
+                        .config
+                        .bluetooth
+                        .retry_backoffs_secs
+                        .first()
+                        .copied()
+                        .unwrap_or(2);
+                    self.retry_attempt = 1;
+                    self.set_state(BridgeState::ErrorBackoff);
+                    let target = Instant::now() + Duration::from_secs(wait_secs);
+                    self.backoff_deadline = Some(Box::pin(tokio::time::sleep_until(target)));
+                }
+                BridgeState::Connected | BridgeState::IdleWait => {
                     warn!("External Bluetooth disconnect detected");
                     self.cancel_idle_timer();
                     self.cancel_backoff_timer();
@@ -647,7 +668,8 @@ impl BridgeActor {
                     self.active_sources.clear();
                     self.set_state(BridgeState::Disconnected);
                 }
-            }
+                _ => {}
+            },
             BluezConnectionEvent::Connected => {
                 if self.state == BridgeState::Disconnected {
                     info!("External Bluetooth connect detected");
@@ -1181,6 +1203,33 @@ mod tests {
             BridgeState::ErrorBackoff
         );
 
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        assert_eq!(handle.status().await.unwrap().state, BridgeState::Connected);
+        assert_eq!(bluez.connect_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unexpected_disconnect_during_playback_auto_reconnects() {
+        let bluez = Arc::new(MockBluez::new(0));
+        let audio = Arc::new(MockAudio::new());
+        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez.clone(), audio);
+
+        handle.send_event(ev("shairport-sync", "active")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.status().await.unwrap().state, BridgeState::Connected);
+        assert_eq!(bluez.connect_calls.load(Ordering::SeqCst), 1);
+
+        // Simulate unexpected Bluetooth drop while music is still playing
+        handle
+            .notify_bluez_event(BluezConnectionEvent::Disconnected)
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            handle.status().await.unwrap().state,
+            BridgeState::ErrorBackoff
+        );
+
+        // Should automatically reconnect after backoff
         tokio::time::sleep(Duration::from_millis(1150)).await;
         assert_eq!(handle.status().await.unwrap().state, BridgeState::Connected);
         assert_eq!(bluez.connect_calls.load(Ordering::SeqCst), 2);
