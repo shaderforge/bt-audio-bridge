@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>bt-audio-bridge</title>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <header class="topbar">
@@ -57,6 +57,7 @@
             <button class="btn" id="btn-disconnect">Disconnect</button>
             <button class="btn warn" id="btn-lock">Enable TV Lock</button>
             <button class="btn" id="btn-quiet">Toggle Quiet Hours</button>
+            <button class="btn" id="btn-fallback" hidden>Wired Fallback</button>
             <button class="btn" id="btn-chime">Test Chime</button>
           </div>
 
@@ -137,6 +138,10 @@
             <span>TTS / Chime Wake-Padding Silence (ms)</span>
             <input type="number" id="set-tts-pad" min="0" max="5000" required>
           </label>
+          <label class="field">
+            <span>Wired / USB-DAC Fallback Sink (optional)</span>
+            <input type="text" id="set-fallback-sink" placeholder="alsa_output.usb-DAC.analog-stereo">
+          </label>
           <div class="field checks">
             <label class="checkbox">
               <input type="checkbox" id="set-prewarm">
@@ -214,6 +219,6 @@
     </div>
   </main>
 
-  <script src="/app.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>

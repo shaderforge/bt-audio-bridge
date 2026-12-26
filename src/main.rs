@@ -4,6 +4,7 @@ mod audio;
 mod bluez;
 mod config;
 mod diagnostics;
+mod metrics;
 mod mqtt;
 mod quiet_hours;
 mod state;
@@ -26,6 +27,7 @@ use crate::bluez::dbus::DbusBluezController;
 use crate::bluez::BluezController;
 use crate::config::Config;
 use crate::diagnostics::{LogBuffer, LogBufferLayer};
+use crate::metrics::BridgeMetrics;
 use crate::mqtt::spawn_mqtt_client;
 use crate::state::spawn_bridge_actor;
 use crate::watchdog::spawn_watchdog;
@@ -72,7 +74,13 @@ async fn main() {
     };
 
     let audio: Arc<dyn audio::AudioBackend> = Arc::new(PactlAudioBackend::new(&cfg));
-    let bridge = spawn_bridge_actor(cfg.clone(), Arc::clone(&bluez), Arc::clone(&audio));
+    let metrics = Arc::new(BridgeMetrics::new());
+    let bridge = spawn_bridge_actor(
+        cfg.clone(),
+        Arc::clone(&bluez),
+        Arc::clone(&audio),
+        Arc::clone(&metrics),
+    );
 
     // Watch PipeWire/PulseAudio streams (enables Snapcast & hookless sources automatically).
     spawn_stream_monitor(cfg.clone(), Arc::clone(&audio), bridge.clone());
@@ -107,6 +115,7 @@ async fn main() {
         bluez,
         audio,
         logs: log_buffer,
+        metrics,
     };
 
     let app = api::build_router(app_state);

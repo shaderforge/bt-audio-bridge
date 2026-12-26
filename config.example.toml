@@ -53,6 +53,8 @@ max_volume_percent = 35
 # Wie lange nach BlueZ Connect gewartet wird, bis PipeWire/PulseAudio den Sink anlegt
 sink_wait_timeout_secs = 10
 sink_prefix = "bluez_output."
+# Optionaler Kabel-/USB-DAC-Sink als Fallback, falls Bluetooth ausfällt (oder per Web-UI umschaltbar)
+# fallback_sink = "alsa_output.usb-DAC.analog-stereo"
 # Automatischer PipeWire/PulseAudio Stream-Monitor (erkennt z. B. snapclient ohne Hooks)
 stream_monitor_enabled = true
 stream_monitor_interval_ms = 1000

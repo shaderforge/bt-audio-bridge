@@ -134,10 +134,12 @@ Contributions welcome via PR!
 | :--- | :--- | :--- |
 | `/` | `GET` | Embedded Web-UI (Dashboard, Settings, Diagnostics & Logs, Bluetooth Scan & Select) |
 | `/health` | `GET` | Healthcheck (`ok`) |
-| `/api/v1/status` | `GET` | Live status snapshot (state, codec, RSSI, quiet hours, idle timer) |
+| `/metrics` | `GET` | Prometheus text exposition metrics (`0.0.4`) |
+| `/api/v1/status` | `GET` | Live status snapshot (state, codec, RSSI, quiet hours, fallback, idle timer) |
 | `/api/v1/ws` | `GET` | WebSocket real-time status stream |
 | `/api/v1/connect` / `/disconnect` | `POST` | Manual connect / disconnect |
 | `/api/v1/lock` | `POST` | TV Priority / DND lock (`{"locked": true}`) |
+| `/api/v1/fallback` | `POST` | Toggle wired/USB-DAC fallback sink (`{"enabled": true}`) |
 | `/api/v1/quiet-hours` | `POST` | Night mode override (`{"forced": true \| false \| null}`) |
 | `/api/v1/volume` | `POST` | Set digital output volume (`{"percent": 80}`) |
 | `/api/v1/play` | `POST` | Play audio URL (`{"url":"...","duck_others":true}`) or raw WAV/MP3/OGG bytes |
@@ -153,10 +155,29 @@ Contributions welcome via PR!
 
 ## Home Assistant Integration
 
+### Option A: Home Assistant Add-on (Ingress Web-UI)
+This repository is a ready-to-use **Home Assistant Add-on Repository** (`repository.yaml` + `bt-audio-bridge/`):
+1. In Home Assistant go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories**.
+2. Add `https://github.com/shaderforge/bt-audio-bridge`.
+3. Install **bt-audio-bridge**, start it, and open the **BT Audio Bridge** sidebar panel (Ingress).
+
+### Option B: MQTT Auto-Discovery (Standalone / Docker)
 Enable `[mqtt]` in `config.toml` and point it at your MQTT broker. **bt-audio-bridge** automatically registers itself via **Home Assistant MQTT Discovery** with:
 - **Sensors:** Bridge State, Active Sources, Bluetooth Codec, Signal Strength (RSSI)
 - **Switches:** TV Priority Lock, Quiet Hours Night Mode
 - **Buttons:** Connect Soundbar, Disconnect Soundbar, Play Test Chime
+
+---
+
+## Monitoring (Prometheus & Grafana)
+
+Scrape `http://<SERVER-IP>:8080/metrics` with Prometheus and import [dashboards/grafana-bt-audio-bridge.json](dashboards/grafana-bt-audio-bridge.json) into Grafana for live panels covering bridge state, active sources, volume, RSSI signal strength, wired fallback state, and connect/auto-reconnect counters.
+
+---
+
+## Wired / USB-DAC Fallback
+
+Set `audio.fallback_sink` in `config.toml` (or in the Web-UI **Settings** tab) to any local PipeWire/ALSA sink (e.g. `alsa_output.usb-DAC.analog-stereo`). If Bluetooth fails all retry attempts during active playback — or when toggled manually via the Web-UI / `POST /api/v1/fallback` — streams automatically route to the wired sink so playback never stays silent.
 
 ---
 

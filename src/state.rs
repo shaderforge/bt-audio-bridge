@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 use crate::audio::{AudioBackend, SinkInfo};
 use crate::bluez::{BluezConnectionEvent, BluezController, DeviceInfo};
 use crate::config::{Config, RuntimeSettings, WakeWebhookConfig};
+use crate::metrics::BridgeMetrics;
 use crate::quiet_hours;
 use crate::wake::trigger_wake_webhook;
 
@@ -51,6 +52,8 @@ pub struct TrackMetadata {
 pub struct StatusSnapshot {
     pub state: BridgeState,
     pub locked: bool,
+    pub fallback_active: bool,
+    pub fallback_sink: Option<String>,
     pub quiet_hours_active: bool,
     pub quiet_hours_override: Option<bool>,
     pub effective_max_volume: u8,
@@ -74,6 +77,10 @@ enum BridgeCommand {
     ManualConnect,
     ManualDisconnect,
     SetLock(bool),
+    SetFallback {
+        enabled: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     SetQuietHoursOverride(Option<bool>),
     SelectDevice {
         mac: String,
@@ -124,6 +131,20 @@ impl BridgeHandle {
 
     pub async fn set_lock(&self, locked: bool) {
         let _ = self.tx.send(BridgeCommand::SetLock(locked)).await;
+    }
+
+    pub async fn set_fallback(&self, enabled: bool) -> Result<(), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::SetFallback {
+                enabled,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
     }
 
     pub async fn set_quiet_hours_override(&self, forced: Option<bool>) {
@@ -215,6 +236,7 @@ pub fn spawn_bridge_actor(
     config: Config,
     bluez: Arc<dyn BluezController>,
     audio: Arc<dyn AudioBackend>,
+    metrics: Arc<BridgeMetrics>,
 ) -> BridgeHandle {
     let (tx, rx) = mpsc::channel(128);
     let (status_tx, _) = broadcast::channel(64);
@@ -234,10 +256,12 @@ pub fn spawn_bridge_actor(
         config,
         bluez,
         audio,
+        metrics,
         cmd_tx: tx,
         cmd_rx: rx,
         status_tx,
         state: initial_state,
+        fallback_active: false,
         active_sources: HashSet::new(),
         active_sink: None,
         active_codec: None,
@@ -263,11 +287,13 @@ struct BridgeActor {
     config: Config,
     bluez: Arc<dyn BluezController>,
     audio: Arc<dyn AudioBackend>,
+    metrics: Arc<BridgeMetrics>,
     cmd_tx: mpsc::Sender<BridgeCommand>,
     cmd_rx: mpsc::Receiver<BridgeCommand>,
     status_tx: broadcast::Sender<StatusSnapshot>,
 
     state: BridgeState,
+    fallback_active: bool,
     active_sources: HashSet<String>,
     active_sink: Option<SinkInfo>,
     active_codec: Option<String>,
@@ -378,6 +404,8 @@ impl BridgeActor {
         StatusSnapshot {
             state: self.state,
             locked: self.state == BridgeState::Locked,
+            fallback_active: self.fallback_active,
+            fallback_sink: self.config.audio.fallback_sink.clone(),
             quiet_hours_active: qh_active,
             quiet_hours_override: self.quiet_hours_override,
             effective_max_volume: max_vol,
@@ -448,6 +476,11 @@ impl BridgeActor {
             }
             BridgeCommand::SetLock(locked) => {
                 self.handle_set_lock(locked).await;
+                self.broadcast_status().await;
+            }
+            BridgeCommand::SetFallback { enabled, reply } => {
+                let res = self.handle_set_fallback(enabled).await;
+                let _ = reply.send(res);
                 self.broadcast_status().await;
             }
             BridgeCommand::SetQuietHoursOverride(forced) => {
@@ -582,10 +615,71 @@ impl BridgeActor {
         Ok(())
     }
 
+    async fn handle_set_fallback(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            let sink_name = self
+                .config
+                .audio
+                .fallback_sink
+                .clone()
+                .ok_or_else(|| "no audio.fallback_sink configured".to_string())?;
+            self.activate_fallback_sink(&sink_name).await
+        } else {
+            if self.fallback_active {
+                info!("Disabling wired/USB-DAC fallback; returning to Bluetooth mode");
+                self.fallback_active = false;
+                self.active_sink = None;
+                if !self.active_sources.is_empty()
+                    && !matches!(self.state, BridgeState::Locked | BridgeState::Unconfigured)
+                {
+                    self.begin_connect();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    async fn activate_fallback_sink(&mut self, sink_name: &str) -> Result<(), String> {
+        info!(sink = %sink_name, "Activating wired/USB-DAC fallback audio sink");
+        self.attempt_seq = self.attempt_seq.wrapping_add(1);
+        self.cancel_idle_timer();
+        self.cancel_backoff_timer();
+        let _ = self.bluez.disconnect().await;
+
+        self.audio
+            .set_default_sink(sink_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(vol) = self.volume_percent {
+            let clamped =
+                quiet_hours::clamp_volume(vol, &self.config.quiet_hours, self.quiet_hours_override);
+            let _ = self.audio.set_sink_volume(sink_name, clamped).await;
+        }
+        let _ = self.audio.move_all_streams_to_sink(sink_name).await;
+
+        self.fallback_active = true;
+        self.active_codec = Some("Wired Fallback".to_string());
+        self.active_sink = Some(SinkInfo {
+            name: sink_name.to_string(),
+            profile: Some("wired-fallback".to_string()),
+        });
+        self.metrics.inc_fallback();
+        if self.state != BridgeState::Locked && self.state != BridgeState::Unconfigured {
+            self.set_state(BridgeState::Disconnected);
+        }
+        Ok(())
+    }
+
     async fn handle_ensure_connected_sink(
         &mut self,
         reply: oneshot::Sender<Result<SinkInfo, String>>,
     ) {
+        if self.fallback_active {
+            if let Some(sink) = self.active_sink.clone() {
+                let _ = reply.send(Ok(sink));
+                return;
+            }
+        }
         if self.state == BridgeState::Unconfigured {
             let _ = reply.send(Err(
                 "no Bluetooth speaker selected yet (open Web-UI to Scan & Select)".to_string(),
@@ -706,6 +800,7 @@ impl BridgeActor {
                         .copied()
                         .unwrap_or(2);
                     self.retry_attempt = 1;
+                    self.metrics.inc_auto_reconnect();
                     self.set_state(BridgeState::ErrorBackoff);
                     let target = Instant::now() + Duration::from_secs(wait_secs);
                     self.backoff_deadline = Some(Box::pin(tokio::time::sleep_until(target)));
@@ -717,6 +812,7 @@ impl BridgeActor {
                     self.active_sink = None;
                     self.active_codec = None;
                     self.active_sources.clear();
+                    self.metrics.inc_disconnect();
                     self.set_state(BridgeState::Disconnected);
                 }
                 _ => {}
@@ -765,6 +861,7 @@ impl BridgeActor {
         if let Err(err) = self.bluez.disconnect().await {
             warn!("BlueZ disconnect returned error: {err}");
         }
+        self.metrics.inc_disconnect();
         if self.state != BridgeState::Locked {
             self.set_state(BridgeState::Disconnected);
         }
@@ -839,11 +936,13 @@ impl BridgeActor {
         match result {
             Ok((sink, codec)) => {
                 info!(sink = %sink.name, codec = ?codec, "Bluetooth audio pipeline ready");
+                self.fallback_active = false;
                 self.active_sink = Some(sink.clone());
                 self.active_codec = codec;
                 self.last_error = None;
                 self.retry_attempt = 0;
                 self.consecutive_failures = 0;
+                self.metrics.inc_connect();
                 self.notify_connect_waiters(Ok(sink));
                 if self.active_sources.is_empty() {
                     self.set_state(BridgeState::IdleWait);
@@ -854,6 +953,7 @@ impl BridgeActor {
             }
             Err(err_msg) => {
                 self.consecutive_failures += 1;
+                self.metrics.inc_connect_failure();
                 error!(
                     error = %err_msg,
                     attempt = self.retry_attempt + 1,
@@ -892,6 +992,13 @@ impl BridgeActor {
                 } else {
                     self.retry_attempt = 0;
                     self.set_state(BridgeState::Disconnected);
+                    if let Some(fb) = self.config.audio.fallback_sink.clone() {
+                        if !self.active_sources.is_empty() {
+                            if let Err(err) = self.activate_fallback_sink(&fb).await {
+                                warn!(sink = %fb, "Automatic fallback sink activation failed: {err}");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -907,6 +1014,7 @@ impl BridgeActor {
         if let Err(err) = self.bluez.disconnect().await {
             warn!("BlueZ disconnect on idle timeout returned error: {err}");
         }
+        self.metrics.inc_disconnect();
         self.set_state(BridgeState::Disconnected);
         self.broadcast_status().await;
     }
@@ -1178,7 +1286,12 @@ mod tests {
     async fn playing_connects_and_idle_disconnects() {
         let bluez = Arc::new(MockBluez::new(0));
         let audio = Arc::new(MockAudio::new());
-        let handle = spawn_bridge_actor(test_config(1, vec![1]), bluez.clone(), audio.clone());
+        let handle = spawn_bridge_actor(
+            test_config(1, vec![1]),
+            bluez.clone(),
+            audio.clone(),
+            Arc::new(BridgeMetrics::new()),
+        );
 
         handle.send_event(ev("librespot", "playing")).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1204,7 +1317,12 @@ mod tests {
     async fn quiet_hours_clamps_volume() {
         let bluez = Arc::new(MockBluez::new(0));
         let audio = Arc::new(MockAudio::new());
-        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez, audio);
+        let handle = spawn_bridge_actor(
+            test_config(60, vec![1]),
+            bluez,
+            audio,
+            Arc::new(BridgeMetrics::new()),
+        );
 
         handle.set_quiet_hours_override(Some(true)).await;
         let applied = handle.set_volume(85).await.unwrap();
@@ -1219,7 +1337,12 @@ mod tests {
     async fn ensure_connected_sink_wakes_and_returns_sink() {
         let bluez = Arc::new(MockBluez::new(0));
         let audio = Arc::new(MockAudio::new());
-        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez, audio);
+        let handle = spawn_bridge_actor(
+            test_config(60, vec![1]),
+            bluez,
+            audio,
+            Arc::new(BridgeMetrics::new()),
+        );
 
         let sink = handle
             .ensure_connected_sink()
@@ -1232,7 +1355,12 @@ mod tests {
     async fn lock_disconnects_and_blocks_events() {
         let bluez = Arc::new(MockBluez::new(0));
         let audio = Arc::new(MockAudio::new());
-        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez.clone(), audio);
+        let handle = spawn_bridge_actor(
+            test_config(60, vec![1]),
+            bluez.clone(),
+            audio,
+            Arc::new(BridgeMetrics::new()),
+        );
 
         handle.send_event(ev("librespot", "playing")).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1249,7 +1377,12 @@ mod tests {
     async fn connect_failure_retries_with_backoff() {
         let bluez = Arc::new(MockBluez::new(1));
         let audio = Arc::new(MockAudio::new());
-        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez.clone(), audio);
+        let handle = spawn_bridge_actor(
+            test_config(60, vec![1]),
+            bluez.clone(),
+            audio,
+            Arc::new(BridgeMetrics::new()),
+        );
 
         handle.send_event(ev("librespot", "playing")).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1267,7 +1400,12 @@ mod tests {
     async fn unexpected_disconnect_during_playback_auto_reconnects() {
         let bluez = Arc::new(MockBluez::new(0));
         let audio = Arc::new(MockAudio::new());
-        let handle = spawn_bridge_actor(test_config(60, vec![1]), bluez.clone(), audio);
+        let handle = spawn_bridge_actor(
+            test_config(60, vec![1]),
+            bluez.clone(),
+            audio,
+            Arc::new(BridgeMetrics::new()),
+        );
 
         handle.send_event(ev("shairport-sync", "active")).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1288,5 +1426,23 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1150)).await;
         assert_eq!(handle.status().await.unwrap().state, BridgeState::Connected);
         assert_eq!(bluez.connect_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn fallback_activates_when_bluetooth_exhausts_retries() {
+        let bluez = Arc::new(MockBluez::new(5));
+        let audio = Arc::new(MockAudio::new());
+        let mut cfg = test_config(60, vec![]);
+        cfg.audio.fallback_sink = Some("alsa_output.usb-DAC.analog-stereo".into());
+        let handle = spawn_bridge_actor(cfg, bluez, audio, Arc::new(BridgeMetrics::new()));
+
+        handle.send_event(ev("shairport-sync", "active")).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = handle.status().await.unwrap();
+        assert!(st.fallback_active);
+        assert_eq!(
+            st.active_sink.as_ref().map(|s| s.name.as_str()),
+            Some("alsa_output.usb-DAC.analog-stereo")
+        );
     }
 }

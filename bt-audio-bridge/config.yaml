@@ -1,0 +1,60 @@
+name: bt-audio-bridge
+version: "0.3.0"
+slug: bt_audio_bridge
+description: On-demand Bluetooth soundbar bridge with Web-UI Scan & Select, Audio Ducking, Quiet Hours, Wired Fallback, and MQTT Discovery
+url: https://github.com/shaderforge/bt-audio-bridge
+arch:
+  - amd64
+  - aarch64
+startup: services
+boot: auto
+init: false
+host_network: true
+host_dbus: true
+audio: true
+ingress: true
+ingress_port: 8080
+panel_icon: mdi:bluetooth-audio
+panel_title: BT Audio Bridge
+ports:
+  8080/tcp: 8080
+ports_description:
+  8080/tcp: Web-UI, REST API, WebSocket & Prometheus /metrics
+options:
+  adapter: hci0
+  device_mac: ""
+  idle_timeout_secs: 300
+  wake_settle_ms: 2500
+  default_volume_percent: 100
+  duck_volume_percent: 20
+  tts_wake_padding_ms: 700
+  fallback_sink: ""
+  quiet_hours_enabled: true
+  quiet_hours_start: "22:00"
+  quiet_hours_end: "07:00"
+  quiet_hours_max_volume: 35
+  mqtt_enabled: false
+  mqtt_host: core-mosquitto
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
+  log_level: info
+schema:
+  adapter: str
+  device_mac: str?
+  idle_timeout_secs: int(10,86400)
+  wake_settle_ms: int(0,15000)
+  default_volume_percent: int(0,100)
+  duck_volume_percent: int(0,100)
+  tts_wake_padding_ms: int(0,5000)
+  fallback_sink: str?
+  quiet_hours_enabled: bool
+  quiet_hours_start: str
+  quiet_hours_end: str
+  quiet_hours_max_volume: int(0,100)
+  mqtt_enabled: bool
+  mqtt_host: str
+  mqtt_port: port
+  mqtt_username: str?
+  mqtt_password: password?
+  log_level: list(debug|info|warn|error)

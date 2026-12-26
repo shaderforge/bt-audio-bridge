@@ -2,13 +2,19 @@ const $ = (id) => document.getElementById(id);
 
 let currentLocked = false;
 let currentQuietActive = false;
+let currentFallbackActive = false;
 let currentTargetMac = "";
 let scanPollTimer = null;
 let diagPollTimer = null;
 let volDebounce = null;
 
+function relUrl(path) {
+  const clean = path.startsWith("/") ? path.slice(1) : path;
+  return `./${clean}`;
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(relUrl(path), {
     headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
   });
@@ -41,9 +47,18 @@ document.querySelectorAll(".tab").forEach((btn) => {
 function renderStatus(st) {
   currentLocked = !!st.locked;
   currentQuietActive = !!st.quiet_hours_active;
+  currentFallbackActive = !!st.fallback_active;
   currentTargetMac = (st.device?.mac || "").toUpperCase();
 
   $("setup-banner").hidden = st.state !== "UNCONFIGURED";
+
+  const fbBtn = $("btn-fallback");
+  if (st.fallback_sink) {
+    fbBtn.hidden = false;
+    fbBtn.textContent = currentFallbackActive ? "Return to Bluetooth" : "Use Wired Fallback";
+  } else {
+    fbBtn.hidden = true;
+  }
 
   const badge = $("state-badge");
   badge.textContent = st.state;
@@ -90,7 +105,8 @@ function renderStatus(st) {
 
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`);
+  const basePath = location.pathname.replace(/\/$/, "");
+  const ws = new WebSocket(`${proto}//${location.host}${basePath}/api/v1/ws`);
 
   ws.onopen = () => $("ws-dot").classList.add("online");
   ws.onmessage = (ev) => {
@@ -184,6 +200,7 @@ async function loadSettings() {
     $("set-def-vol").value = s.default_volume_percent ?? "";
     $("set-duck-vol").value = s.duck_volume_percent;
     $("set-tts-pad").value = s.tts_wake_padding_ms;
+    $("set-fallback-sink").value = s.fallback_sink || "";
     $("set-prewarm").checked = !!s.prewarm_on_session_connect;
     $("set-a2dp").checked = !!s.enforce_a2dp_profile;
     $("set-qh-enabled").checked = !!s.quiet_hours.enabled;
@@ -207,6 +224,7 @@ $("settings-form").onsubmit = async (e) => {
     default_volume_percent: defVolRaw === "" ? null : Number(defVolRaw),
     duck_volume_percent: Number($("set-duck-vol").value),
     tts_wake_padding_ms: Number($("set-tts-pad").value),
+    fallback_sink: $("set-fallback-sink").value.trim() || null,
     quiet_hours: {
       enabled: $("set-qh-enabled").checked,
       start: $("set-qh-start").value.trim(),
@@ -303,6 +321,13 @@ $("btn-quiet").onclick = () =>
   api("/api/v1/quiet-hours", {
     method: "POST",
     body: JSON.stringify({ forced: !currentQuietActive }),
+  });
+$("btn-fallback").onclick = () =>
+  api("/api/v1/fallback", {
+    method: "POST",
+    body: JSON.stringify({ enabled: !currentFallbackActive }),
+  }).catch((err) => {
+    $("play-msg").textContent = `Fallback error: ${err.message}`;
   });
 $("btn-chime").onclick = async () => {
   $("play-msg").textContent = "Playing test chime...";

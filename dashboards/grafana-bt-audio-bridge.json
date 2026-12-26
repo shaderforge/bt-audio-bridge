@@ -1,0 +1,126 @@
+{
+  "title": "bt-audio-bridge Overview",
+  "uid": "bt-audio-bridge-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["bluetooth", "audio", "pipewire", "homelab"],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "label": "Prometheus"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Bridge State",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "bt_bridge_state", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "UNCONFIGURED", "color": "blue" },
+                "1": { "text": "DISCONNECTED", "color": "semi-dark-purple" },
+                "2": { "text": "CONNECTING", "color": "yellow" },
+                "3": { "text": "CONNECTED", "color": "green" },
+                "4": { "text": "IDLE_WAIT", "color": "orange" },
+                "5": { "text": "ERROR_BACKOFF", "color": "red" },
+                "6": { "text": "LOCKED", "color": "purple" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Sources",
+      "gridPos": { "h": 4, "w": 4, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "bt_bridge_active_sources", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Output Volume (%)",
+      "gridPos": { "h": 4, "w": 4, "x": 10, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "bt_bridge_volume_percent", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percent" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Auto-Reconnects",
+      "gridPos": { "h": 4, "w": 5, "x": 14, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "bt_bridge_auto_reconnects_total", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Fallback Active",
+      "gridPos": { "h": 4, "w": 5, "x": 19, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "bt_bridge_fallback_active", "refId": "A" }],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "Bluetooth", "color": "green" },
+                "1": { "text": "Wired Fallback", "color": "orange" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Connection State & Active Sources",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "bt_bridge_connected", "legendFormat": "Bluetooth Connected", "refId": "A" },
+        { "expr": "bt_bridge_active_sources", "legendFormat": "Active Sources", "refId": "B" },
+        { "expr": "bt_bridge_fallback_active", "legendFormat": "Fallback Active", "refId": "C" }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Bluetooth Signal Strength (RSSI dBm)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "bt_bridge_rssi_dbm", "legendFormat": "RSSI (dBm)", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "dBm" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Connects, Failures & Auto-Reconnects",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        { "expr": "bt_bridge_connects_total", "legendFormat": "Connects", "refId": "A" },
+        { "expr": "bt_bridge_connect_failures_total", "legendFormat": "Connect Failures", "refId": "B" },
+        { "expr": "bt_bridge_auto_reconnects_total", "legendFormat": "Auto-Reconnects", "refId": "C" },
+        { "expr": "bt_bridge_alerts_played_total", "legendFormat": "Alerts / Chimes Played", "refId": "D" }
+      ]
+    }
+  ]
+}

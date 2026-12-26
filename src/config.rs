@@ -150,6 +150,10 @@ pub struct AudioConfig {
     pub sink_wait_timeout_secs: u64,
     #[serde(default = "default_sink_prefix")]
     pub sink_prefix: String,
+    /// Optional wired / USB-DAC PipeWire sink name used as automatic or manual fallback
+    /// when Bluetooth is unreachable (e.g. "alsa_output.usb-DAC.analog-stereo").
+    #[serde(default)]
+    pub fallback_sink: Option<String>,
     #[serde(default = "default_true")]
     pub stream_monitor_enabled: bool,
     #[serde(default = "default_stream_monitor_interval_ms")]
@@ -163,6 +167,7 @@ impl Default for AudioConfig {
         Self {
             sink_wait_timeout_secs: default_sink_wait_timeout_secs(),
             sink_prefix: default_sink_prefix(),
+            fallback_sink: None,
             stream_monitor_enabled: true,
             stream_monitor_interval_ms: default_stream_monitor_interval_ms(),
             watched_stream_clients: default_watched_stream_clients(),
@@ -243,6 +248,8 @@ pub struct RuntimeSettings {
     pub default_volume_percent: Option<u8>,
     pub duck_volume_percent: u8,
     pub tts_wake_padding_ms: u64,
+    #[serde(default)]
+    pub fallback_sink: Option<String>,
     pub quiet_hours: QuietHoursConfig,
 }
 
@@ -458,6 +465,7 @@ impl Config {
             default_volume_percent: self.behavior.default_volume_percent,
             duck_volume_percent: self.behavior.duck_volume_percent,
             tts_wake_padding_ms: self.behavior.tts_wake_padding_ms,
+            fallback_sink: self.audio.fallback_sink.clone(),
             quiet_hours: self.quiet_hours.clone(),
         }
     }
@@ -470,6 +478,12 @@ impl Config {
         self.behavior.default_volume_percent = settings.default_volume_percent;
         self.behavior.duck_volume_percent = settings.duck_volume_percent;
         self.behavior.tts_wake_padding_ms = settings.tts_wake_padding_ms;
+        self.audio.fallback_sink = settings
+            .fallback_sink
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         self.quiet_hours = settings.quiet_hours.clone();
     }
 

@@ -15,6 +15,7 @@ use crate::audio::AudioBackend;
 use crate::bluez::{BluezController, DiscoveredDevice};
 use crate::config::{Config, RuntimeSettings};
 use crate::diagnostics::{collect_diagnostics, DiagnosticsReport, LogBuffer};
+use crate::metrics::BridgeMetrics;
 use crate::state::{BridgeHandle, SourceEvent, StatusSnapshot};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -28,11 +29,17 @@ pub struct AppState {
     pub bluez: Arc<dyn BluezController>,
     pub audio: Arc<dyn AudioBackend>,
     pub logs: LogBuffer,
+    pub metrics: Arc<BridgeMetrics>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct LockRequest {
     pub locked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FallbackRequest {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,13 +98,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(ui_index))
         .route("/style.css", get(ui_css))
         .route("/app.js", get(ui_js))
-        // Core API & WebSocket
+        // Core API, Metrics & WebSocket
         .route("/health", get(health))
+        .route("/metrics", get(get_metrics))
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/ws", get(ws_handler))
         .route("/api/v1/connect", post(post_connect))
         .route("/api/v1/disconnect", post(post_disconnect))
         .route("/api/v1/lock", post(post_lock))
+        .route("/api/v1/fallback", post(post_fallback))
         .route("/api/v1/quiet-hours", post(post_quiet_hours))
         .route("/api/v1/volume", post(post_volume))
         // HTTP / TTS Audio & Chime
@@ -136,6 +145,19 @@ async fn ui_js() -> impl IntoResponse {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn get_metrics(State(state): State<AppState>) -> Result<impl IntoResponse, StatusCode> {
+    let snap = state
+        .bridge
+        .status()
+        .await
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let body = state.metrics.render_prometheus(&snap);
+    Ok((
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    ))
 }
 
 async fn get_status(State(state): State<AppState>) -> Result<Json<StatusSnapshot>, StatusCode> {
@@ -205,6 +227,18 @@ async fn post_lock(
     (StatusCode::OK, Json(AckResponse { ok: true }))
 }
 
+async fn post_fallback(
+    State(state): State<AppState>,
+    Json(req): Json<FallbackRequest>,
+) -> Result<Json<AckResponse>, (StatusCode, String)> {
+    state
+        .bridge
+        .set_fallback(req.enabled)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(AckResponse { ok: true }))
+}
+
 async fn post_quiet_hours(
     State(state): State<AppState>,
     Json(req): Json<QuietHoursRequest>,
@@ -269,6 +303,7 @@ async fn post_play(
         (StatusCode::BAD_GATEWAY, e.to_string())
     })?;
 
+    state.metrics.inc_alert_played();
     Ok(Json(AckResponse { ok: true }))
 }
 
@@ -292,6 +327,7 @@ async fn post_chime(
     .await
     .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
+    state.metrics.inc_alert_played();
     Ok(Json(AckResponse { ok: true }))
 }
 
