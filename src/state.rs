@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::audio::{AudioBackend, SinkInfo};
 use crate::bluez::{BluezConnectionEvent, BluezController, DeviceInfo};
-use crate::config::{Config, WakeWebhookConfig};
+use crate::config::{Config, RuntimeSettings, WakeWebhookConfig};
 use crate::quiet_hours;
 use crate::wake::trigger_wake_webhook;
 
@@ -92,6 +92,11 @@ enum BridgeCommand {
         result: Result<(SinkInfo, Option<String>), String>,
     },
     GetStatus(oneshot::Sender<StatusSnapshot>),
+    GetSettings(oneshot::Sender<RuntimeSettings>),
+    UpdateSettings {
+        settings: RuntimeSettings,
+        reply: oneshot::Sender<Result<RuntimeSettings, String>>,
+    },
 }
 
 #[derive(Clone)]
@@ -181,6 +186,28 @@ impl BridgeHandle {
 
     pub fn subscribe_status(&self) -> broadcast::Receiver<StatusSnapshot> {
         self.status_tx.subscribe()
+    }
+
+    pub async fn get_settings(&self) -> Option<RuntimeSettings> {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(BridgeCommand::GetSettings(tx)).await.is_err() {
+            return None;
+        }
+        rx.await.ok()
+    }
+
+    pub async fn update_settings(&self, settings: RuntimeSettings) -> Result<RuntimeSettings, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(BridgeCommand::UpdateSettings {
+                settings,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "bridge actor unavailable".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "bridge actor dropped reply".to_string())?
     }
 }
 
@@ -486,6 +513,30 @@ impl BridgeActor {
             BridgeCommand::GetStatus(reply) => {
                 let snapshot = self.build_snapshot().await;
                 let _ = reply.send(snapshot);
+            }
+            BridgeCommand::GetSettings(reply) => {
+                let _ = reply.send(self.config.runtime_settings());
+            }
+            BridgeCommand::UpdateSettings { settings, reply } => {
+                let res = match settings.validate() {
+                    Ok(()) => {
+                        self.config.apply_runtime_settings(&settings);
+                        if let Err(err) = self.config.save_persisted_settings(&settings) {
+                            warn!("Could not persist settings.json (applied in memory): {err}");
+                        }
+                        info!(
+                            idle_timeout_secs = settings.idle_timeout_secs,
+                            wake_settle_ms = settings.wake_settle_ms,
+                            quiet_enabled = settings.quiet_hours.enabled,
+                            "Updated runtime settings via Web-UI"
+                        );
+                        self.updated_at = Utc::now();
+                        Ok(self.config.runtime_settings())
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(res);
+                self.broadcast_status().await;
             }
         }
     }
@@ -1073,6 +1124,10 @@ mod tests {
 
         async fn get_active_codec(&self) -> Result<Option<String>, AudioError> {
             Ok(Some("SBC-XQ".into()))
+        }
+
+        async fn list_sinks(&self) -> Result<Vec<String>, AudioError> {
+            Ok(vec!["bluez_output.AA_BB_CC_DD_EE_FF.1".into()])
         }
 
         async fn set_target_mac(&self, _mac: &str) {}

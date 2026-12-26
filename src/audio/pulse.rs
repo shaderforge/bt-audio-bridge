@@ -154,6 +154,14 @@ impl AudioBackend for PactlAudioBackend {
         Ok(parse_active_card_codec(&stdout, &card_name))
     }
 
+    async fn list_sinks(&self) -> Result<Vec<String>, AudioError> {
+        let stdout = self.run_pactl(&["list", "short", "sinks"]).await?;
+        Ok(stdout
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(1).map(|s| s.to_string()))
+            .collect())
+    }
+
     async fn set_target_mac(&self, mac: &str) {
         *self.target_mac.write().await = Some(mac.to_uppercase());
     }

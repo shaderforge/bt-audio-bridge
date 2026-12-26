@@ -50,6 +50,8 @@ pub trait AudioBackend: Send + Sync {
     async fn sink_exists(&self, sink_name: &str) -> Result<bool, AudioError>;
     /// Returns the active Bluetooth A2DP codec/profile label for the configured card (e.g. "AAC", "SBC-XQ", "aptX HD").
     async fn get_active_codec(&self) -> Result<Option<String>, AudioError>;
+    /// Lists all currently available audio sink names in PipeWire/PulseAudio.
+    async fn list_sinks(&self) -> Result<Vec<String>, AudioError>;
     /// Updates the target Bluetooth MAC at runtime when selected via Web-UI.
     async fn set_target_mac(&self, mac: &str);
 }

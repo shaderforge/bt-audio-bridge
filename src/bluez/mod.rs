@@ -67,5 +67,6 @@ pub trait BluezController: Send + Sync {
     /// Updates the target speaker MAC address at runtime (used by Web-UI Scan & Select).
     async fn set_target_mac(&self, mac: &str) -> Result<(), BluezError>;
     /// Returns the currently configured target speaker MAC, if any.
+    #[allow(dead_code)]
     async fn target_mac(&self) -> Option<String>;
 }

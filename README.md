@@ -1,52 +1,112 @@
-# bt-audio-bridge (v0.3 – Alle Phasen komplett)
+# bt-audio-bridge
 
-Headless Multi-Source Bluetooth Soundbar Bridge in **Rust (`tokio` + `zbus` + `axum` + `rumqttc`)**.
-Steuert BlueZ und PipeWire/PulseAudio on-demand, sodass eine Bluetooth-Soundbar (z. B. Teufel) wie ein nativer Netzwerk-Lautsprecher für **Spotify Connect**, **AirPlay 2**, **HTTP/TTS-Durchsagen** und **Snapcast** funktioniert – inkl. Web-UI, Nachtmodus, Watchdog und Home-Assistant MQTT Auto-Discovery.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-tokio%20%2B%20zbus%20%2B%20axum-orange.svg)](Cargo.toml)
 
-## Features
+Turn any **Bluetooth soundbar or speaker** into a reliable, always-ready **AirPlay 2, Spotify Connect, Snapcast, and Home Assistant** network speaker from a headless Linux server.
 
-- **Multi-Source Support:** Spotify Connect (`librespot`), AirPlay 2 (`shairport-sync`), Snapcast (`snapclient`, optional via Compose-Profil `multiroom`) und HTTP/Webhook-Audio.
-- **Dual-Trigger-Erkennung:** Kombiniert Push-Hooks (`librespot`/`shairport-sync`) mit einem automatischen PipeWire/PulseAudio-Stream-Monitor (erkennt auch `snapclient` ohne eigene Hooks).
-- **Audio-Ducking & Wake-Padding:** `POST /api/v1/play` und `POST /api/v1/chime` ducken laufende Musik automatisch herunter, senden konfigurierbare Vorlauf-Stille für das Teufel-Aufwachen und stellen danach die Original-Lautstärke wieder her.
-- **Embedded Web-UI (`http://<SERVER-IP>:8080`):** Live-Dashboard via WebSocket, Quick-Controls (Connect, Disconnect, TV-Lock, Nachtmodus, Lautstärke, Test-Chime, Audio-URL-Test), Codec/RSSI-Telemetrie und integrierter **Bluetooth Pairing-Assistent**.
-- **Nachtmodus / Quiet Hours Volume Cap:** Begrenzt die maximale Lautstärke automatisch im konfigurierten Zeitfenster (z. B. `22:00–07:00` auf max. `35%`) und lässt sich per Web-UI, REST-API oder Home Assistant manuell übersteuern.
-- **Home Assistant MQTT Auto-Discovery:** Erscheint automatisch als Gerät mit Sensoren (Status, aktive Quellen, Codec, RSSI), Schaltern (TV-Lock, Nachtmodus) und Buttons (Connect, Disconnect, Test-Chime).
-- **Härtung & Watchdog:** Stuck-Sink-Erkennung (automatischer Soft-Reconnect wenn der PipeWire-Sink verschwindet), automatischer Bluetooth-Adapter-Reset bei Serienfehlern sowie optionaler Deep-Standby-Wake-Webhook.
-- **Hybrid Docker & Bare-Metal fähig:** Einmaliges Host-Setup für BlueZ + Headless-PipeWire, danach wahlweise via `docker compose` oder nativ per `systemd`.
+Instead of keeping Bluetooth permanently occupied (blocking your TV or phone) or leaving streams silently broken after standby, **`bt-audio-bridge`** orchestrates **BlueZ** and **PipeWire** on-demand: it wakes your Bluetooth speaker when playback starts, enforces A2DP audio quality, ducks music during smart-home announcements, and cleanly disconnects after inactivity.
 
 ---
 
-## Schnellstart (VM / Docker – empfohlen)
+## Key Features
 
-### 1. Host vorbereiten (einmalig)
+- **On-Demand Bluetooth State Machine:** Automatically wakes your speaker on playback (`DISCONNECTED → CONNECTING → CONNECTED`), auto-reconnects on unexpected drops during active playback, and releases the speaker after a configurable idle timeout (`IDLE_WAIT → DISCONNECTED`) so your TV or phone can use it again.
+- **Zero-Config Web-UI Scan & Select:** No SSH or `bluetoothctl` needed — open the embedded Web-UI (`:8080`), click **Scan**, and click **Select & Pair** (includes a headless BlueZ `NoInputNoOutput` + Legacy PIN `0000` pairing agent).
+- **Multi-Source Ready:** Works with **AirPlay 2** (`shairport-sync`), **Music Assistant** (official Spotify Connect `soloist` engine), **Spotify Connect** (`librespot`), **Snapcast** multi-room (`--profile multiroom`), and **HTTP/Webhook Audio** (`POST /api/v1/play` & `/api/v1/chime`).
+- **Audio Ducking & Wake-Padding:** Announcements and doorbells automatically duck active music, prepend configurable silence so soundbar amplifiers don't clip the first syllable, and smoothly restore volume afterward.
+- **TV Priority Lock & Quiet Hours Night Mode:** Lock the bridge when watching TV (`POST /api/v1/lock` or Home Assistant switch), and cap maximum volume during quiet hours (e.g. `22:00–07:00`).
+- **Self-Healing Watchdog & Diagnostics:** Detects PipeWire "stuck sinks", power-cycles wedged Bluetooth adapters after repeated failures, monitors `btusb` autosuspend, and streams live logs in the Web-UI.
+- **Home Assistant MQTT Auto-Discovery:** Zero-YAML integration with sensors (state, active sources, codec, RSSI), switches (TV Priority Lock, Quiet Hours), and buttons (Connect, Disconnect, Test Chime).
+- **Hybrid Host + Docker (or Bare Metal):** Host runs only BlueZ + headless PipeWire; all services run cleanly in Docker without `--privileged`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["Network Clients"]
+        SP["Spotify App / AirPlay 2"]
+        HA["Home Assistant / Webhooks"]
+        BR["Browser (Web-UI)"]
+    end
+
+    subgraph Docker["Docker Compose Stack (network_mode: host)"]
+        MA["Music Assistant\n(Spotify Connect / UI)"]
+        SS["shairport-sync\n(AirPlay 2)"]
+        SN["snapclient\n(optional Multi-Room)"]
+        subgraph Bridge["bt-audio-bridge (Rust)"]
+            API["axum HTTP/WS API\n+ Embedded Web-UI"]
+            SM["State Machine &\nAuto-Reconnect"]
+            TTS["TTS / Chime Player\n+ Audio Ducking"]
+            MQTT["MQTT Auto-Discovery"]
+        end
+    end
+
+    subgraph Host["Linux Host (Systemd)"]
+        DBUS["System D-Bus"]
+        BZ["BlueZ (bluetoothd)"]
+        PW["Headless PipeWire +\nWirePlumber (A2DP)"]
+    end
+
+    SB["Bluetooth Soundbar / Speaker"]
+
+    SP --> MA & SS
+    MA -- "AirPlay / RAOP" --> SS
+    HA --> API & MQTT
+    BR --> API
+
+    SS -- "Hook Events" --> API
+    SS & SN & TTS -- "Audio Stream" --> PW
+    SM -- "zbus (Connect / Pairing / Watch)" --> DBUS --> BZ
+    SM -- "Sink Routing / Ducking / Monitor" --> PW
+    PW -- "A2DP Audio" --> BZ <== "Bluetooth" ==> SB
+```
+
+---
+
+## Quickstart (Linux VM / Server + Docker)
+
+### 1. One-time host setup (BlueZ + Headless PipeWire)
+Run on any Debian/Ubuntu host or VM with a Bluetooth adapter (USB passthrough supported on Proxmox):
+
 ```bash
+git clone https://github.com/shaderforge/bt-audio-bridge.git
+cd bt-audio-bridge
 chmod +x host-setup/setup-host.sh hooks/notify-bridge.sh
 sudo ./host-setup/setup-host.sh
 ```
 
-### 2. Stack starten & Soundbar im Browser auswählen (ohne MAC abtippen!)
+> **Tip for Proxmox / Cloud VMs:** Cloud kernels (`linux-image-cloud-amd64`) omit USB & Bluetooth modules (`xhci_hcd`, `btusb`). Install the standard `linux-image-amd64` + `firmware-realtek` (or `firmware-iwlwifi`) kernel in your VM.
+
+### 2. Start the stack
 ```bash
 cp config.example.toml config.toml
+mkdir -p data/bridge-state data/librespot-cache data/music-assistant
+sudo chown -R 1050:1050 data/bridge-state data/librespot-cache
 echo "BLUETOOTH_GID=$(getent group bluetooth | cut -d: -f3)" > .env
 
-# Standard (Spotify Connect + AirPlay 2 + Web-UI):
 docker compose up -d --build
-
-# Optional inkl. Snapcast Multi-Room:
-docker compose --profile multiroom up -d --build
 ```
 
-Danach einfach im Browser `http://<SERVER-IP>:8080` öffnen:
-1. Teufel Soundbar in den Pairing-Modus versetzen.
-2. Im Web-UI auf **„Jetzt nach Soundbar scannen“** klicken (Liste aktualisiert sich alle 2 Sekunden live).
-3. Bei deiner Soundbar auf **„Auswählen & Koppeln“** klicken – fertig! Die MAC wird automatisch in `/var/lib/bt-audio-bridge/device.json` gespeichert und überlebt jeden Neustart.
+Optional Compose profiles:
+- Multi-room Snapcast: `docker compose --profile multiroom up -d --build`
+- Standalone `librespot`: `docker compose --profile librespot up -d --build`
+
+### 3. Pair & select your speaker in the browser
+1. Open **`http://<SERVER-IP>:8080`**.
+2. Put your soundbar/speaker into Bluetooth pairing mode.
+3. Click **Scan** and then **Select & Pair** on your speaker — the MAC address is persisted automatically in `data/bridge-state/device.json`.
+4. Click **Test Chime** to verify end-to-end audio!
+5. *(Optional)* Open **Music Assistant** at `http://<SERVER-IP>:8095` to connect Spotify and enable the **Spotify Connect** plugin (set *Volume Mode* to **Sync with Spotify** for native volume control from the Spotify app).
 
 ---
 
-## Schnellstart (Bare Metal ohne Docker)
+## Bare-Metal Deployment (without Docker)
 
 ```bash
-# Benötigt pulseaudio-utils und ffmpeg auf dem Host
+# Requires pulseaudio-utils and ffmpeg on the host
 cargo build --release
 sudo install -m 0755 target/release/bt-audio-bridge /usr/local/bin/bt-audio-bridge
 sudo install -d /etc/bt-audio-bridge
@@ -58,37 +118,55 @@ sudo systemctl enable --now bt-audio-bridge
 
 ---
 
-## HTTP-API
+## Tested Hardware
 
-| Endpoint | Methode | Beschreibung |
+Contributions welcome via PR!
+
+| Soundbar / Speaker | Bluetooth Adapter | Host / Environment | Status |
+| :--- | :--- | :--- | :--- |
+| **Teufel CINEBAR 22** (Legacy PIN `0000`) | **ASUS USB-BT500** (`0b05:190e`, RTL8761B) | Proxmox VE + Debian 13 KVM VM (USB Passthrough) | ✅ Working (AirPlay 2, Spotify Connect via Music Assistant, Ducking, Auto-Wake & Auto-Disconnect) |
+
+---
+
+## HTTP API
+
+| Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/` | `GET` | Eingebettetes Web-UI (Live-Dashboard + Pairing-Assistent) |
+| `/` | `GET` | Embedded Web-UI (Dashboard, Settings, Diagnostics & Logs, Bluetooth Scan & Select) |
 | `/health` | `GET` | Healthcheck (`ok`) |
-| `/api/v1/status` | `GET` | Live-Status inkl. Codec, RSSI, Quiet Hours & Idle-Restzeit |
-| `/api/v1/ws` | `GET` | WebSocket für Echtzeit-Status-Updates |
-| `/api/v1/connect` | `POST` | Manuell verbinden |
-| `/api/v1/disconnect` | `POST` | Manuell trennen |
-| `/api/v1/lock` | `POST` | TV-Vorrang / DND setzen (`{"locked": true}`) |
-| `/api/v1/quiet-hours` | `POST` | Nachtmodus-Override (`{"forced": true \| false \| null}`) |
-| `/api/v1/volume` | `POST` | Sink-Lautstärke setzen (`{"percent": 40}` – wird im Nachtmodus begrenzt) |
-| `/api/v1/play` | `POST` | Audio-URL (`{"url":"...","duck_others":true}`) oder rohe Audio-Bytes abspielen |
-| `/api/v1/chime` | `POST` | Eingebauten Zwei-Ton-Chime mit Audio-Ducking abspielen |
-| `/api/v1/bluetooth/scan` | `POST` | Bluetooth-Discovery starten/stoppen (`{"enabled": true}`) |
-| `/api/v1/bluetooth/devices` | `GET` | Gefundene Bluetooth-Geräte auflisten |
-| `/api/v1/bluetooth/pair` | `POST` | Gerät koppeln & vertrauen (`{"mac": "AA:BB:CC:DD:EE:FF"}`) |
-| `/api/v1/bluetooth/select` | `POST` | One-Click Scan & Select: koppelt, speichert & aktiviert Soundbar live (`{"mac": "...", "auto_connect": true}`) |
-| `/internal/event` | `POST` | Interner Hook-Endpoint für `librespot` / `shairport-sync` |
+| `/api/v1/status` | `GET` | Live status snapshot (state, codec, RSSI, quiet hours, idle timer) |
+| `/api/v1/ws` | `GET` | WebSocket real-time status stream |
+| `/api/v1/connect` / `/disconnect` | `POST` | Manual connect / disconnect |
+| `/api/v1/lock` | `POST` | TV Priority / DND lock (`{"locked": true}`) |
+| `/api/v1/quiet-hours` | `POST` | Night mode override (`{"forced": true \| false \| null}`) |
+| `/api/v1/volume` | `POST` | Set digital output volume (`{"percent": 80}`) |
+| `/api/v1/play` | `POST` | Play audio URL (`{"url":"...","duck_others":true}`) or raw WAV/MP3/OGG bytes |
+| `/api/v1/chime` | `POST` | Play built-in two-tone chime with ducking & wake-padding |
+| `/api/v1/settings` | `GET` / `POST` | Read or update runtime settings live (persisted to `settings.json`) |
+| `/api/v1/diagnostics` | `GET` | System health report (BlueZ, PipeWire, `btusb` autosuspend, recent logs) |
+| `/api/v1/bluetooth/scan` | `POST` | Start/stop Bluetooth discovery (`{"enabled": true}`) |
+| `/api/v1/bluetooth/devices` | `GET` | List discovered Bluetooth devices |
+| `/api/v1/bluetooth/select` | `POST` | Pair, trust, persist, and activate a speaker (`{"mac":"...","auto_connect":true}`) |
+| `/internal/event` | `POST` | Event hook endpoint for `shairport-sync` / `librespot` |
 
 ---
 
-## Home Assistant Integration (MQTT Auto-Discovery)
+## Home Assistant Integration
 
-In `config.toml` einfach `[mqtt]` aktivieren (`enabled = true`, Broker-Host & Zugangsdaten eintragen). Nach dem Neustart erscheint **„Teufel Soundbar Bridge“** automatisch unter *Einstellungen → Geräte & Dienste → MQTT* mit allen Sensoren, Schaltern (`TV Priority Lock`, `Quiet Hours Night Mode`) und Buttons (`Connect`, `Disconnect`, `Play Test Chime`).
+Enable `[mqtt]` in `config.toml` and point it at your MQTT broker. **bt-audio-bridge** automatically registers itself via **Home Assistant MQTT Discovery** with:
+- **Sensors:** Bridge State, Active Sources, Bluetooth Codec, Signal Strength (RSSI)
+- **Switches:** TV Priority Lock, Quiet Hours Night Mode
+- **Buttons:** Connect Soundbar, Disconnect Soundbar, Play Test Chime
 
 ---
 
-## Tests ausführen
+## Development & Tests
 
 ```bash
 cargo test
+cargo clippy --all-targets -- -D warnings
 ```
+
+## License
+
+[MIT](LICENSE)

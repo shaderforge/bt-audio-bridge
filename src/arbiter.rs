@@ -6,6 +6,7 @@ use crate::audio::AudioBackend;
 
 /// Source priority levels for multi-source arbitration.
 /// Lower numeric rank = higher priority.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AudioPriority {
     /// P0: Alerts, doorbells, Home Assistant TTS announcements.
@@ -16,6 +17,7 @@ pub enum AudioPriority {
     Background = 2,
 }
 
+#[allow(dead_code)]
 pub fn classify_source(source: &str) -> AudioPriority {
     let lower = source.to_lowercase();
     if lower.contains("tts") || lower.contains("alert") || lower.contains("chime") {

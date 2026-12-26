@@ -24,6 +24,7 @@ services:
       - ./data/bridge-state:/var/lib/bt-audio-bridge
       - /run/dbus/system_bus_socket:/run/dbus/system_bus_socket
       - /run/user/${AUDIO_UID:-1050}/pulse:/run/audio/pulse
+      - /sys/module:/sys/module:ro
 
   librespot:
     build:

@@ -13,7 +13,8 @@ use tracing::warn;
 use crate::audio::player::{generate_chime_wav, play_alert_audio, AudioSource};
 use crate::audio::AudioBackend;
 use crate::bluez::{BluezController, DiscoveredDevice};
-use crate::config::Config;
+use crate::config::{Config, RuntimeSettings};
+use crate::diagnostics::{collect_diagnostics, DiagnosticsReport, LogBuffer};
 use crate::state::{BridgeHandle, SourceEvent, StatusSnapshot};
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
@@ -26,6 +27,7 @@ pub struct AppState {
     pub bridge: BridgeHandle,
     pub bluez: Arc<dyn BluezController>,
     pub audio: Arc<dyn AudioBackend>,
+    pub logs: LogBuffer,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +103,9 @@ pub fn build_router(state: AppState) -> Router {
         // HTTP / TTS Audio & Chime
         .route("/api/v1/play", post(post_play))
         .route("/api/v1/chime", post(post_chime))
+        // Live Settings & Diagnostics
+        .route("/api/v1/settings", get(get_settings).post(post_settings))
+        .route("/api/v1/diagnostics", get(get_diagnostics))
         // Bluetooth Pairing & Scan-and-Select Wizard
         .route("/api/v1/bluetooth/scan", post(post_bt_scan))
         .route("/api/v1/bluetooth/devices", get(get_bt_devices))
@@ -343,4 +348,30 @@ async fn post_internal_event(
 ) -> (StatusCode, Json<AckResponse>) {
     state.bridge.send_event(event).await;
     (StatusCode::ACCEPTED, Json(AckResponse { ok: true }))
+}
+
+async fn get_settings(State(state): State<AppState>) -> Result<Json<RuntimeSettings>, StatusCode> {
+    state
+        .bridge
+        .get_settings()
+        .await
+        .map(Json)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn post_settings(
+    State(state): State<AppState>,
+    Json(req): Json<RuntimeSettings>,
+) -> Result<Json<RuntimeSettings>, (StatusCode, String)> {
+    let updated = state
+        .bridge
+        .update_settings(req)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(updated))
+}
+
+async fn get_diagnostics(State(state): State<AppState>) -> Json<DiagnosticsReport> {
+    let report = collect_diagnostics(&state.config, &state.bluez, &state.audio, &state.logs).await;
+    Json(report)
 }

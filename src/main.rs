@@ -3,6 +3,7 @@ mod arbiter;
 mod audio;
 mod bluez;
 mod config;
+mod diagnostics;
 mod mqtt;
 mod quiet_hours;
 mod state;
@@ -14,6 +15,8 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use crate::api::AppState;
@@ -22,17 +25,21 @@ use crate::audio::pulse::PactlAudioBackend;
 use crate::bluez::dbus::DbusBluezController;
 use crate::bluez::BluezController;
 use crate::config::Config;
+use crate::diagnostics::{LogBuffer, LogBufferLayer};
 use crate::mqtt::spawn_mqtt_client;
 use crate::state::spawn_bridge_actor;
 use crate::watchdog::spawn_watchdog;
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("bt_audio_bridge=info")),
-        )
+    let log_buffer = LogBuffer::new();
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("bt_audio_bridge=info"));
+
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(LogBufferLayer::new(log_buffer.clone()))
         .init();
 
     let config_path = std::env::args()
@@ -99,6 +106,7 @@ async fn main() {
         bridge,
         bluez,
         audio,
+        logs: log_buffer,
     };
 
     let app = api::build_router(app_state);

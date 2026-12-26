@@ -233,6 +233,46 @@ struct PersistedDevice {
     device_mac: String,
 }
 
+/// Subset of configuration that can be edited live in the Web-UI and persisted to `settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSettings {
+    pub idle_timeout_secs: u64,
+    pub wake_settle_ms: u64,
+    pub prewarm_on_session_connect: bool,
+    pub enforce_a2dp_profile: bool,
+    pub default_volume_percent: Option<u8>,
+    pub duck_volume_percent: u8,
+    pub tts_wake_padding_ms: u64,
+    pub quiet_hours: QuietHoursConfig,
+}
+
+impl RuntimeSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(vol) = self.default_volume_percent {
+            if vol > 100 {
+                return Err(format!("default_volume_percent ({vol}) must be <= 100"));
+            }
+        }
+        if self.duck_volume_percent > 100 {
+            return Err(format!(
+                "duck_volume_percent ({}) must be <= 100",
+                self.duck_volume_percent
+            ));
+        }
+        if self.quiet_hours.max_volume_percent > 100 {
+            return Err(format!(
+                "quiet_hours.max_volume_percent ({}) must be <= 100",
+                self.quiet_hours.max_volume_percent
+            ));
+        }
+        NaiveTime::parse_from_str(&self.quiet_hours.start, "%H:%M")
+            .map_err(|_| format!("quiet_hours.start '{}' must be HH:MM", self.quiet_hours.start))?;
+        NaiveTime::parse_from_str(&self.quiet_hours.end, "%H:%M")
+            .map_err(|_| format!("quiet_hours.end '{}' must be HH:MM", self.quiet_hours.end))?;
+        Ok(())
+    }
+}
+
 fn default_bind() -> String {
     "0.0.0.0:8080".to_string()
 }
@@ -349,6 +389,12 @@ impl Config {
             cfg.bluetooth.device_mac = Some(saved_mac);
         }
 
+        // Load runtime settings overrides saved via Web-UI (settings.json)
+        if let Some(saved_settings) = cfg.load_persisted_settings() {
+            info!("Loaded runtime settings overrides from settings.json");
+            cfg.apply_runtime_settings(&saved_settings);
+        }
+
         cfg.validate()?;
         Ok(cfg)
     }
@@ -397,6 +443,54 @@ impl Config {
 
     pub fn persisted_device_path(&self) -> PathBuf {
         Path::new(&self.server.state_dir).join("device.json")
+    }
+
+    pub fn persisted_settings_path(&self) -> PathBuf {
+        Path::new(&self.server.state_dir).join("settings.json")
+    }
+
+    pub fn runtime_settings(&self) -> RuntimeSettings {
+        RuntimeSettings {
+            idle_timeout_secs: self.behavior.idle_timeout_secs,
+            wake_settle_ms: self.bluetooth.wake_settle_ms,
+            prewarm_on_session_connect: self.behavior.prewarm_on_session_connect,
+            enforce_a2dp_profile: self.behavior.enforce_a2dp_profile,
+            default_volume_percent: self.behavior.default_volume_percent,
+            duck_volume_percent: self.behavior.duck_volume_percent,
+            tts_wake_padding_ms: self.behavior.tts_wake_padding_ms,
+            quiet_hours: self.quiet_hours.clone(),
+        }
+    }
+
+    pub fn apply_runtime_settings(&mut self, settings: &RuntimeSettings) {
+        self.behavior.idle_timeout_secs = settings.idle_timeout_secs;
+        self.bluetooth.wake_settle_ms = settings.wake_settle_ms;
+        self.behavior.prewarm_on_session_connect = settings.prewarm_on_session_connect;
+        self.behavior.enforce_a2dp_profile = settings.enforce_a2dp_profile;
+        self.behavior.default_volume_percent = settings.default_volume_percent;
+        self.behavior.duck_volume_percent = settings.duck_volume_percent;
+        self.behavior.tts_wake_padding_ms = settings.tts_wake_padding_ms;
+        self.quiet_hours = settings.quiet_hours.clone();
+    }
+
+    pub fn load_persisted_settings(&self) -> Option<RuntimeSettings> {
+        let raw = std::fs::read_to_string(self.persisted_settings_path()).ok()?;
+        let parsed: RuntimeSettings = serde_json::from_str(&raw).ok()?;
+        parsed.validate().ok()?;
+        Some(parsed)
+    }
+
+    pub fn save_persisted_settings(&self, settings: &RuntimeSettings) -> Result<(), String> {
+        settings.validate()?;
+        let path = self.persisted_settings_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create state dir {}: {e}", parent.display()))?;
+        }
+        let payload = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        std::fs::write(&path, payload)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        Ok(())
     }
 
     pub fn load_persisted_mac(&self) -> Option<String> {

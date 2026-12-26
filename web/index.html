@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="de">
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -12,98 +12,206 @@
       <span class="dot" id="ws-dot" title="WebSocket Status"></span>
       <h1>bt-audio-bridge</h1>
     </div>
-    <span class="badge" id="state-badge">LADE...</span>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="dashboard">Dashboard</button>
+      <button class="tab" data-tab="settings">Settings</button>
+      <button class="tab" data-tab="diagnostics">Diagnostics &amp; Logs</button>
+    </nav>
+    <span class="badge" id="state-badge">LOADING...</span>
   </header>
 
-  <main class="grid">
-    <!-- First-Run Onboarding Banner -->
-    <section class="card full setup-banner" id="setup-banner" hidden>
-      <div>
-        <h2>Willkommen! Noch keine Soundbar ausgewählt</h2>
-        <p class="muted">Du brauchst keine MAC-Adresse abzutippen: Versetze deine Teufel Soundbar in den Pairing-Modus, starte den Bluetooth-Scan und klicke unten auf <strong>Auswählen &amp; Koppeln</strong>.</p>
-      </div>
-      <button class="btn primary" id="btn-setup-scan">Jetzt nach Soundbar scannen</button>
-    </section>
+  <main class="container">
+    <!-- TAB 1: DASHBOARD -->
+    <div class="tab-panel active" id="panel-dashboard">
+      <div class="grid">
+        <section class="card full setup-banner" id="setup-banner" hidden>
+          <div>
+            <h2>Welcome! No Bluetooth speaker selected yet</h2>
+            <p class="muted">No need to look up MAC addresses: put your soundbar into pairing mode, start a Bluetooth scan, and click <strong>Select &amp; Pair</strong> below.</p>
+          </div>
+          <button class="btn primary" id="btn-setup-scan">Scan for Speakers</button>
+        </section>
 
-    <!-- Status & Quick Controls -->
-    <section class="card">
-      <h2>Soundbar Status</h2>
-      <div class="kv-grid">
-        <div class="kv"><span>Gerät</span><strong id="dev-name">–</strong></div>
-        <div class="kv"><span>MAC</span><code id="dev-mac">–</code></div>
-        <div class="kv"><span>Signal (RSSI)</span><strong id="dev-rssi">–</strong></div>
-        <div class="kv"><span>Bluetooth-Codec</span><strong id="dev-codec">–</strong></div>
-        <div class="kv"><span>Audio-Sink</span><code id="sink-name">–</code></div>
-        <div class="kv"><span>Aktive Quellen</span><strong id="active-sources">Keine</strong></div>
-        <div class="kv"><span>Auto-Disconnect</span><strong id="idle-countdown">–</strong></div>
-        <div class="kv"><span>Nachtmodus</span><strong id="quiet-status">Aus</strong></div>
-      </div>
+        <section class="card">
+          <h2>Speaker Status</h2>
+          <div class="kv-grid">
+            <div class="kv"><span>Device</span><strong id="dev-name">–</strong></div>
+            <div class="kv"><span>MAC</span><code id="dev-mac">–</code></div>
+            <div class="kv"><span>Signal (RSSI)</span><strong id="dev-rssi">–</strong></div>
+            <div class="kv"><span>Bluetooth Codec</span><strong id="dev-codec">–</strong></div>
+            <div class="kv"><span>Audio Sink</span><code id="sink-name">–</code></div>
+            <div class="kv"><span>Active Sources</span><strong id="active-sources">None</strong></div>
+            <div class="kv"><span>Auto-Disconnect</span><strong id="idle-countdown">–</strong></div>
+            <div class="kv"><span>Quiet Hours</span><strong id="quiet-status">Off</strong></div>
+          </div>
 
-      <div class="track-box" id="track-box" hidden>
-        <span class="muted">Letzter Titel</span>
-        <strong id="track-text"></strong>
-      </div>
+          <div class="track-box" id="track-box" hidden>
+            <span class="muted">Last Track</span>
+            <strong id="track-text"></strong>
+          </div>
 
-      <div class="error-box" id="error-box" hidden></div>
+          <div class="error-box" id="error-box" hidden></div>
 
-      <div class="actions">
-        <button class="btn primary" id="btn-connect">Verbinden</button>
-        <button class="btn" id="btn-disconnect">Trennen</button>
-        <button class="btn warn" id="btn-lock">TV-Lock aktivieren</button>
-        <button class="btn" id="btn-quiet">Nachtmodus umschalten</button>
-        <button class="btn" id="btn-chime">Test-Chime</button>
-      </div>
+          <div class="actions">
+            <button class="btn primary" id="btn-connect">Connect</button>
+            <button class="btn" id="btn-disconnect">Disconnect</button>
+            <button class="btn warn" id="btn-lock">Enable TV Lock</button>
+            <button class="btn" id="btn-quiet">Toggle Quiet Hours</button>
+            <button class="btn" id="btn-chime">Test Chime</button>
+          </div>
 
-      <div class="slider-row">
-        <label for="volume-slider">Lautstärke: <strong id="volume-val">–</strong></label>
-        <input type="range" id="volume-slider" min="0" max="100" value="35">
-      </div>
-    </section>
+          <div class="slider-row">
+            <label for="volume-slider">Digital Output Volume: <strong id="volume-val">–</strong></label>
+            <input type="range" id="volume-slider" min="0" max="100" value="100">
+          </div>
+        </section>
 
-    <!-- HTTP / TTS Audio Test -->
-    <section class="card">
-      <h2>Audio / Durchsage abspielen</h2>
-      <p class="muted">Spielt eine Audio-URL (MP3/WAV/OGG) on-demand ab und duckt laufende Musik automatisch herunter.</p>
-      <form id="play-form" class="stack">
-        <input type="url" id="play-url" placeholder="https://example.com/chime.mp3" required>
-        <label class="checkbox">
-          <input type="checkbox" id="play-duck" checked>
-          Laufende Musik während der Wiedergabe ducken
-        </label>
-        <button type="submit" class="btn primary">Abspielen</button>
-      </form>
-      <div class="status-msg" id="play-msg"></div>
-    </section>
+        <section class="card">
+          <h2>Play Audio / Announcement</h2>
+          <p class="muted">Plays an audio URL (MP3/WAV/OGG) on-demand, ducks active music, and prepends wake-padding silence.</p>
+          <form id="play-form" class="stack">
+            <input type="url" id="play-url" placeholder="https://example.com/chime.mp3" required>
+            <label class="checkbox">
+              <input type="checkbox" id="play-duck" checked>
+              Duck active music during playback
+            </label>
+            <button type="submit" class="btn primary">Play</button>
+          </form>
+          <div class="status-msg" id="play-msg"></div>
+        </section>
 
-    <!-- Bluetooth Scan & Select Wizard -->
-    <section class="card full" id="bt-wizard">
-      <div class="card-header">
-        <h2>Bluetooth Scan &amp; Select</h2>
-        <div class="actions inline">
-          <button class="btn primary" id="btn-scan-start">Scan starten</button>
-          <button class="btn" id="btn-scan-stop">Scan stoppen</button>
-          <button class="btn" id="btn-refresh-devs">Aktualisieren</button>
-        </div>
+        <section class="card full" id="bt-wizard">
+          <div class="card-header">
+            <h2>Bluetooth Scan &amp; Select</h2>
+            <div class="actions inline">
+              <button class="btn primary" id="btn-scan-start">Start Scan</button>
+              <button class="btn" id="btn-scan-stop">Stop Scan</button>
+              <button class="btn" id="btn-refresh-devs">Refresh</button>
+            </div>
+          </div>
+          <p class="muted">Put your speaker into pairing mode, start scanning, and click <strong>Select &amp; Pair</strong> — the MAC is persisted automatically.</p>
+          <div class="status-msg" id="bt-msg"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>MAC</th>
+                  <th>RSSI</th>
+                  <th>Status</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="bt-devices-body">
+                <tr><td colspan="5" class="muted">No devices loaded yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
       </div>
-      <p class="muted">Versetze deine Soundbar in den Pairing-Modus, starte den Scan und klicke auf <strong>Auswählen &amp; Koppeln</strong> – die MAC wird automatisch gespeichert.</p>
-      <div class="status-msg" id="bt-msg"></div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>MAC</th>
-              <th>RSSI</th>
-              <th>Status</th>
-              <th>Aktion</th>
-            </tr>
-          </thead>
-          <tbody id="bt-devices-body">
-            <tr><td colspan="5" class="muted">Noch keine Geräte geladen.</td></tr>
-          </tbody>
-        </table>
+    </div>
+
+    <!-- TAB 2: LIVE SETTINGS -->
+    <div class="tab-panel" id="panel-settings">
+      <section class="card">
+        <h2>Runtime Settings</h2>
+        <p class="muted">Changes apply immediately and persist to <code>settings.json</code> across restarts.</p>
+        <form id="settings-form" class="settings-grid">
+          <label class="field">
+            <span>Idle Disconnect Timeout (seconds)</span>
+            <input type="number" id="set-idle" min="10" max="86400" required>
+          </label>
+          <label class="field">
+            <span>Soundbar Wake-Settle Delay (ms)</span>
+            <input type="number" id="set-wake" min="0" max="15000" required>
+          </label>
+          <label class="field">
+            <span>Default Output Volume (%)</span>
+            <input type="number" id="set-def-vol" min="0" max="100" placeholder="100">
+          </label>
+          <label class="field">
+            <span>Ducking Volume during Alerts (%)</span>
+            <input type="number" id="set-duck-vol" min="0" max="100" required>
+          </label>
+          <label class="field">
+            <span>TTS / Chime Wake-Padding Silence (ms)</span>
+            <input type="number" id="set-tts-pad" min="0" max="5000" required>
+          </label>
+          <div class="field checks">
+            <label class="checkbox">
+              <input type="checkbox" id="set-prewarm">
+              Pre-warm Bluetooth on session_connected
+            </label>
+            <label class="checkbox">
+              <input type="checkbox" id="set-a2dp">
+              Enforce A2DP sink profile on connect
+            </label>
+          </div>
+
+          <h3 class="full-span">Quiet Hours (Night Mode Volume Cap)</h3>
+          <div class="field checks">
+            <label class="checkbox">
+              <input type="checkbox" id="set-qh-enabled">
+              Enable scheduled Quiet Hours
+            </label>
+          </div>
+          <label class="field">
+            <span>Start Time (HH:MM)</span>
+            <input type="text" id="set-qh-start" pattern="\d{2}:\d{2}" placeholder="22:00" required>
+          </label>
+          <label class="field">
+            <span>End Time (HH:MM)</span>
+            <input type="text" id="set-qh-end" pattern="\d{2}:\d{2}" placeholder="07:00" required>
+          </label>
+          <label class="field">
+            <span>Max Volume during Quiet Hours (%)</span>
+            <input type="number" id="set-qh-max" min="0" max="100" required>
+          </label>
+
+          <div class="full-span actions">
+            <button type="submit" class="btn primary">Save Settings</button>
+            <button type="button" class="btn" id="btn-reload-settings">Reload</button>
+          </div>
+        </form>
+        <div class="status-msg" id="settings-msg"></div>
+      </section>
+    </div>
+
+    <!-- TAB 3: DIAGNOSTICS & LOGS -->
+    <div class="tab-panel" id="panel-diagnostics">
+      <div class="grid">
+        <section class="card full">
+          <div class="card-header">
+            <h2>System Diagnostics</h2>
+            <div class="actions inline">
+              <label class="checkbox">
+                <input type="checkbox" id="diag-autorefresh" checked>
+                Auto-refresh (3s)
+              </label>
+              <button class="btn primary" id="btn-refresh-diag">Refresh</button>
+            </div>
+          </div>
+
+          <div class="diag-grid">
+            <div class="diag-item"><span>Version</span><strong id="diag-version">–</strong></div>
+            <div class="diag-item"><span>BlueZ D-Bus</span><strong id="diag-bluez">–</strong></div>
+            <div class="diag-item"><span>PipeWire / Pulse</span><strong id="diag-pw">–</strong></div>
+            <div class="diag-item"><span>btusb Autosuspend</span><strong id="diag-autosuspend">–</strong></div>
+            <div class="diag-item"><span>State Dir Writable</span><strong id="diag-statedir">–</strong></div>
+            <div class="diag-item"><span>Available Sinks</span><code id="diag-sinks">–</code></div>
+          </div>
+
+          <div class="warn-box" id="diag-autosuspend-warn" hidden>
+            <strong>Warning:</strong> Kernel <code>btusb</code> autosuspend is enabled. On Realtek/Intel USB dongles this can cause periodic A2DP drops (~15 min). Run <code>host-setup/setup-host.sh</code> or set <code>options btusb enable_autosuspend=0</code>.
+          </div>
+        </section>
+
+        <section class="card full">
+          <h2>Live Daemon Logs</h2>
+          <pre class="log-box" id="diag-logs">Loading logs...</pre>
+        </section>
       </div>
-    </section>
+    </div>
   </main>
 
   <script src="/app.js"></script>

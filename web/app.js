@@ -4,6 +4,7 @@ let currentLocked = false;
 let currentQuietActive = false;
 let currentTargetMac = "";
 let scanPollTimer = null;
+let diagPollTimer = null;
 let volDebounce = null;
 
 async function api(path, options = {}) {
@@ -19,6 +20,24 @@ async function api(path, options = {}) {
   return ct.includes("application/json") ? res.json() : res.text();
 }
 
+// Tab navigation
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.onclick = () => {
+    const target = btn.dataset.tab;
+    document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll(".tab-panel").forEach((p) =>
+      p.classList.toggle("active", p.id === `panel-${target}`)
+    );
+    if (target === "settings") loadSettings();
+    if (target === "diagnostics") {
+      refreshDiagnostics();
+      startDiagPolling();
+    } else {
+      stopDiagPolling();
+    }
+  };
+});
+
 function renderStatus(st) {
   currentLocked = !!st.locked;
   currentQuietActive = !!st.quiet_hours_active;
@@ -30,18 +49,18 @@ function renderStatus(st) {
   badge.textContent = st.state;
   badge.className = `badge ${st.state}`;
 
-  $("dev-name").textContent = st.device?.name || (currentTargetMac ? "Unbekannt" : "Nicht eingerichtet");
+  $("dev-name").textContent = st.device?.name || (currentTargetMac ? "Unknown" : "Not configured");
   $("dev-mac").textContent = currentTargetMac || "–";
   $("dev-rssi").textContent = st.device?.rssi != null ? `${st.device.rssi} dBm` : "–";
   $("dev-codec").textContent = st.active_codec || "–";
-  $("sink-name").textContent = st.active_sink?.name || "Nicht aktiv";
+  $("sink-name").textContent = st.active_sink?.name || "Inactive";
   $("active-sources").textContent =
-    st.active_sources && st.active_sources.length > 0 ? st.active_sources.join(", ") : "Keine";
+    st.active_sources && st.active_sources.length > 0 ? st.active_sources.join(", ") : "None";
   $("idle-countdown").textContent =
     st.idle_remaining_secs != null ? `${st.idle_remaining_secs}s` : "–";
   $("quiet-status").textContent = currentQuietActive
-    ? `Aktiv (Max ${st.effective_max_volume}%)`
-    : "Aus";
+    ? `Active (Max ${st.effective_max_volume}%)`
+    : "Off";
 
   if (st.volume_percent != null) {
     $("volume-slider").value = st.volume_percent;
@@ -50,8 +69,8 @@ function renderStatus(st) {
       : `${st.volume_percent}%`;
   }
 
-  $("btn-lock").textContent = currentLocked ? "TV-Lock aufheben" : "TV-Lock aktivieren";
-  $("btn-quiet").textContent = currentQuietActive ? "Nachtmodus aus" : "Nachtmodus an";
+  $("btn-lock").textContent = currentLocked ? "Release TV Lock" : "Enable TV Lock";
+  $("btn-quiet").textContent = currentQuietActive ? "Disable Quiet Hours" : "Enable Quiet Hours";
 
   if (st.last_track && (st.last_track.artist || st.last_track.title)) {
     $("track-box").hidden = false;
@@ -63,7 +82,7 @@ function renderStatus(st) {
 
   if (st.last_error) {
     $("error-box").hidden = false;
-    $("error-box").textContent = `Letzter Fehler: ${st.last_error}`;
+    $("error-box").textContent = `Last error: ${st.last_error}`;
   } else {
     $("error-box").hidden = true;
   }
@@ -90,28 +109,29 @@ async function refreshDevices() {
     const devices = await api("/api/v1/bluetooth/devices");
     const tbody = $("bt-devices-body");
     if (!devices.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="muted">Keine Geräte gefunden.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">No devices found.</td></tr>';
       return;
     }
     tbody.innerHTML = devices
       .map((d) => {
         const isSelected = currentTargetMac && d.mac.toUpperCase() === currentTargetMac;
-        const flags = [
-          isSelected ? "Aktive Soundbar" : null,
-          d.connected ? "Verbunden" : null,
-          d.paired ? "Gepairt" : null,
-          d.trusted ? "Vertraut" : null,
-        ]
-          .filter(Boolean)
-          .join(", ") || "Neu";
+        const flags =
+          [
+            isSelected ? "Active Speaker" : null,
+            d.connected ? "Connected" : null,
+            d.paired ? "Paired" : null,
+            d.trusted ? "Trusted" : null,
+          ]
+            .filter(Boolean)
+            .join(", ") || "New";
         const btnLabel = isSelected
-          ? "Erneut verbinden"
+          ? "Reconnect"
           : d.paired
-            ? "Als Soundbar wählen"
-            : "Auswählen & Koppeln";
+            ? "Select Speaker"
+            : "Select & Pair";
         return `
           <tr>
-            <td>${escapeHtml(d.name || "Unbekannt")}</td>
+            <td>${escapeHtml(d.name || "Unknown")}</td>
             <td><code>${escapeHtml(d.mac)}</code></td>
             <td>${d.rssi != null ? `${d.rssi} dBm` : "–"}</td>
             <td>${flags}</td>
@@ -124,22 +144,22 @@ async function refreshDevices() {
       })
       .join("");
   } catch (err) {
-    $("bt-msg").textContent = `Fehler beim Laden: ${err.message}`;
+    $("bt-msg").textContent = `Failed to load devices: ${err.message}`;
   }
 }
 
 window.selectDevice = async (mac) => {
   stopScanPolling();
-  $("bt-msg").textContent = `Kopple & speichere ${mac}...`;
+  $("bt-msg").textContent = `Pairing & saving ${mac}...`;
   try {
     await api("/api/v1/bluetooth/select", {
       method: "POST",
       body: JSON.stringify({ mac, auto_connect: true }),
     });
-    $("bt-msg").textContent = `${mac} ausgewählt, gekoppelt und dauerhaft gespeichert!`;
+    $("bt-msg").textContent = `${mac} paired, selected, and persisted!`;
     await refreshDevices();
   } catch (err) {
-    $("bt-msg").textContent = `Auswahl fehlgeschlagen: ${err.message}`;
+    $("bt-msg").textContent = `Selection failed: ${err.message}`;
   }
 };
 
@@ -155,6 +175,117 @@ function stopScanPolling() {
   }
 }
 
+// Settings tab
+async function loadSettings() {
+  try {
+    const s = await api("/api/v1/settings");
+    $("set-idle").value = s.idle_timeout_secs;
+    $("set-wake").value = s.wake_settle_ms;
+    $("set-def-vol").value = s.default_volume_percent ?? "";
+    $("set-duck-vol").value = s.duck_volume_percent;
+    $("set-tts-pad").value = s.tts_wake_padding_ms;
+    $("set-prewarm").checked = !!s.prewarm_on_session_connect;
+    $("set-a2dp").checked = !!s.enforce_a2dp_profile;
+    $("set-qh-enabled").checked = !!s.quiet_hours.enabled;
+    $("set-qh-start").value = s.quiet_hours.start;
+    $("set-qh-end").value = s.quiet_hours.end;
+    $("set-qh-max").value = s.quiet_hours.max_volume_percent;
+    $("settings-msg").textContent = "";
+  } catch (err) {
+    $("settings-msg").textContent = `Failed to load settings: ${err.message}`;
+  }
+}
+
+$("settings-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const defVolRaw = $("set-def-vol").value.trim();
+  const payload = {
+    idle_timeout_secs: Number($("set-idle").value),
+    wake_settle_ms: Number($("set-wake").value),
+    prewarm_on_session_connect: $("set-prewarm").checked,
+    enforce_a2dp_profile: $("set-a2dp").checked,
+    default_volume_percent: defVolRaw === "" ? null : Number(defVolRaw),
+    duck_volume_percent: Number($("set-duck-vol").value),
+    tts_wake_padding_ms: Number($("set-tts-pad").value),
+    quiet_hours: {
+      enabled: $("set-qh-enabled").checked,
+      start: $("set-qh-start").value.trim(),
+      end: $("set-qh-end").value.trim(),
+      max_volume_percent: Number($("set-qh-max").value),
+    },
+  };
+  try {
+    await api("/api/v1/settings", { method: "POST", body: JSON.stringify(payload) });
+    $("settings-msg").textContent = "Settings saved and applied live.";
+  } catch (err) {
+    $("settings-msg").textContent = `Error: ${err.message}`;
+  }
+};
+
+$("btn-reload-settings").onclick = loadSettings;
+
+// Diagnostics & logs tab
+async function refreshDiagnostics() {
+  try {
+    const d = await api("/api/v1/diagnostics");
+    $("diag-version").textContent = `v${d.version} (${d.adapter})`;
+    $("diag-bluez").innerHTML = d.bluez_ok
+      ? `<span class="ok-text">OK (${d.known_bt_devices} devices)</span>`
+      : `<span class="err-text">Error: ${escapeHtml(d.bluez_error || "unreachable")}</span>`;
+    $("diag-pw").innerHTML = d.pipewire_ok
+      ? `<span class="ok-text">OK (${d.available_sinks.length} sinks)</span>`
+      : `<span class="err-text">Error: ${escapeHtml(d.pipewire_error || "unreachable")}</span>`;
+
+    if (d.btusb_autosuspend_enabled === true) {
+      $("diag-autosuspend").innerHTML = `<span class="warn-text">Enabled (not recommended)</span>`;
+      $("diag-autosuspend-warn").hidden = false;
+    } else if (d.btusb_autosuspend_enabled === false) {
+      $("diag-autosuspend").innerHTML = `<span class="ok-text">Disabled (optimal)</span>`;
+      $("diag-autosuspend-warn").hidden = true;
+    } else {
+      $("diag-autosuspend").textContent = "Not readable in container";
+      $("diag-autosuspend-warn").hidden = true;
+    }
+
+    $("diag-statedir").innerHTML = d.state_dir_writable
+      ? `<span class="ok-text">Writable (${escapeHtml(d.state_dir)})</span>`
+      : `<span class="err-text">Read-only (${escapeHtml(d.state_dir)})</span>`;
+    $("diag-sinks").textContent = d.available_sinks.length ? d.available_sinks.join(", ") : "None";
+
+    const logBox = $("diag-logs");
+    if (d.recent_logs && d.recent_logs.length) {
+      logBox.textContent = d.recent_logs
+        .map((l) => `[${l.timestamp}] ${l.level.padEnd(5)} ${l.target}: ${l.message}`)
+        .join("\n");
+      logBox.scrollTop = logBox.scrollHeight;
+    } else {
+      logBox.textContent = "No logs captured yet.";
+    }
+  } catch (err) {
+    $("diag-logs").textContent = `Diagnostics failed: ${err.message}`;
+  }
+}
+
+function startDiagPolling() {
+  stopDiagPolling();
+  if ($("diag-autorefresh").checked) {
+    diagPollTimer = setInterval(refreshDiagnostics, 3000);
+  }
+}
+
+function stopDiagPolling() {
+  if (diagPollTimer) {
+    clearInterval(diagPollTimer);
+    diagPollTimer = null;
+  }
+}
+
+$("diag-autorefresh").onchange = () => {
+  if ($("diag-autorefresh").checked) startDiagPolling();
+  else stopDiagPolling();
+};
+$("btn-refresh-diag").onclick = refreshDiagnostics;
+
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
@@ -163,7 +294,7 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
-// Button handlers
+// Dashboard actions
 $("btn-connect").onclick = () => api("/api/v1/connect", { method: "POST" });
 $("btn-disconnect").onclick = () => api("/api/v1/disconnect", { method: "POST" });
 $("btn-lock").onclick = () =>
@@ -174,12 +305,12 @@ $("btn-quiet").onclick = () =>
     body: JSON.stringify({ forced: !currentQuietActive }),
   });
 $("btn-chime").onclick = async () => {
-  $("play-msg").textContent = "Spiele Test-Chime...";
+  $("play-msg").textContent = "Playing test chime...";
   try {
     await api("/api/v1/chime", { method: "POST" });
-    $("play-msg").textContent = "Test-Chime abgespielt.";
+    $("play-msg").textContent = "Test chime played.";
   } catch (err) {
-    $("play-msg").textContent = `Fehler: ${err.message}`;
+    $("play-msg").textContent = `Error: ${err.message}`;
   }
 };
 
@@ -196,26 +327,26 @@ $("play-form").onsubmit = async (e) => {
   e.preventDefault();
   const url = $("play-url").value.trim();
   const duck_others = $("play-duck").checked;
-  $("play-msg").textContent = "Verbinde & spiele Audio...";
+  $("play-msg").textContent = "Connecting & playing audio...";
   try {
     await api("/api/v1/play", {
       method: "POST",
       body: JSON.stringify({ url, duck_others }),
     });
-    $("play-msg").textContent = "Wiedergabe abgeschlossen.";
+    $("play-msg").textContent = "Playback finished.";
   } catch (err) {
-    $("play-msg").textContent = `Fehler: ${err.message}`;
+    $("play-msg").textContent = `Error: ${err.message}`;
   }
 };
 
 async function startScan() {
-  $("bt-msg").textContent = "Scan läuft (Geräteliste aktualisiert sich alle 2s)...";
+  $("bt-msg").textContent = "Scanning (updating every 2s)...";
   try {
     await api("/api/v1/bluetooth/scan", { method: "POST", body: JSON.stringify({ enabled: true }) });
     startScanPolling();
     setTimeout(refreshDevices, 1000);
   } catch (err) {
-    $("bt-msg").textContent = `Scan-Fehler: ${err.message}`;
+    $("bt-msg").textContent = `Scan error: ${err.message}`;
   }
 }
 
@@ -229,9 +360,9 @@ $("btn-scan-stop").onclick = async () => {
   stopScanPolling();
   try {
     await api("/api/v1/bluetooth/scan", { method: "POST", body: JSON.stringify({ enabled: false }) });
-    $("bt-msg").textContent = "Scan gestoppt.";
+    $("bt-msg").textContent = "Scan stopped.";
   } catch (err) {
-    $("bt-msg").textContent = `Fehler: ${err.message}`;
+    $("bt-msg").textContent = `Error: ${err.message}`;
   }
 };
 
