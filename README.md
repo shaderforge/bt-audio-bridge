@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/banner.svg" alt="bt-audio-bridge banner" width="100%" />
+  <img src="docs/banner.svg?v=2" alt="bt-audio-bridge banner" width="100%" />
 
   <br /><br />
 
