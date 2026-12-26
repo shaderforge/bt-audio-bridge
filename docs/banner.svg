@@ -20,15 +20,21 @@
   <rect x="1" y="1" width="958" height="218" rx="17" fill="none" stroke="#26314a" stroke-width="2"/>
   <ellipse cx="180" cy="40" rx="220" ry="120" fill="url(#glow)"/>
 
-  <!-- Bluetooth + Soundwave Emblem -->
+  <!-- Original Soundbar + Wireless Bridge Emblem (trademark-free) -->
   <g transform="translate(68, 56)">
     <rect x="0" y="0" width="108" height="108" rx="24" fill="#17223b" stroke="#3b82f6" stroke-opacity="0.55" stroke-width="2"/>
-    <!-- Bluetooth rune -->
-    <path d="M44 26 L44 82 M44 26 L66 43 L34 66 M34 42 L66 65 L44 82"
-          fill="none" stroke="#60a5fa" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
-    <!-- Sound waves -->
-    <path d="M77 40 C85 48 85 60 77 68" fill="none" stroke="#22c55e" stroke-width="4.5" stroke-linecap="round"/>
-    <path d="M87 31 C99 44 99 64 87 77" fill="none" stroke="#22c55e" stroke-opacity="0.6" stroke-width="4" stroke-linecap="round"/>
+    <!-- Wireless arc waves above soundbar -->
+    <path d="M36 44 C46 34 62 34 72 44" fill="none" stroke="#22c55e" stroke-width="4" stroke-linecap="round"/>
+    <path d="M26 34 C42 19 66 19 82 34" fill="none" stroke="#22c55e" stroke-opacity="0.55" stroke-width="3.5" stroke-linecap="round"/>
+    <!-- Soundbar body -->
+    <rect x="16" y="56" width="76" height="26" rx="9" fill="#0f172a" stroke="#60a5fa" stroke-width="3"/>
+    <!-- Left & right speaker drivers -->
+    <circle cx="31" cy="69" r="6" fill="none" stroke="#93c5fd" stroke-width="2.5"/>
+    <circle cx="31" cy="69" r="2" fill="#60a5fa"/>
+    <circle cx="77" cy="69" r="6" fill="none" stroke="#93c5fd" stroke-width="2.5"/>
+    <circle cx="77" cy="69" r="2" fill="#60a5fa"/>
+    <!-- Center status LED -->
+    <rect x="46" y="67" width="16" height="4" rx="2" fill="#22c55e"/>
   </g>
 
   <!-- Title & Tagline -->
