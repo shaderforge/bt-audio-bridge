@@ -496,8 +496,7 @@ impl BridgeActor {
 
         let qh_active =
             quiet_hours::is_quiet_hours_active(&self.config.quiet_hours, self.quiet_hours_override);
-        let max_vol =
-            quiet_hours::effective_max_volume(&self.config.quiet_hours, self.quiet_hours_override);
+        let max_vol = self.effective_max_volume();
         let active_speaker_id = self.config.bluetooth.device_mac.as_deref().and_then(|mac| {
             self.config
                 .speakers
@@ -604,11 +603,7 @@ impl BridgeActor {
                 );
                 // Immediately clamp current volume if Quiet Hours is now active
                 if let Some(current_vol) = self.volume_percent {
-                    let clamped = quiet_hours::clamp_volume(
-                        current_vol,
-                        &self.config.quiet_hours,
-                        self.quiet_hours_override,
-                    );
+                    let clamped = current_vol.min(self.effective_max_volume());
                     if clamped != current_vol {
                         let _ = self.apply_volume(clamped, None).await;
                     }
@@ -654,13 +649,42 @@ impl BridgeActor {
                 source,
                 reply,
             } => {
-                let clamped = quiet_hours::clamp_volume(
-                    percent,
-                    &self.config.quiet_hours,
-                    self.quiet_hours_override,
-                );
+                // Echo suppression for AirPlay/Music Assistant must compare the raw 0..100% logical value
+                if source.as_deref() == Some("airplay") {
+                    if let Some((last_logical, ts)) = self.last_ma_push {
+                        if ts.elapsed() < Duration::from_secs(3)
+                            && last_logical.abs_diff(percent) <= 1
+                        {
+                            debug!(
+                                percent,
+                                last_logical,
+                                "Ignoring AirPlay volume echo triggered by Music Assistant sync"
+                            );
+                            let _ = reply.send(Ok(self.volume_percent.unwrap_or(percent)));
+                            return;
+                        }
+                    }
+                }
+
+                let target_hw = if source.as_deref() == Some("airplay") {
+                    quiet_hours::scale_logical_to_hardware(
+                        percent,
+                        self.config.behavior.max_volume_percent,
+                    )
+                } else {
+                    percent
+                };
+                let max_vol = self.effective_max_volume();
+                let clamped = target_hw.min(max_vol);
                 if clamped != percent {
-                    info!(requested = percent, clamped, "Clamped volume due to Quiet Hours");
+                    debug!(
+                        requested = percent,
+                        scaled_hw = target_hw,
+                        clamped,
+                        max_vol,
+                        source = ?source,
+                        "Mapped/clamped volume to speaker hardware range"
+                    );
                 }
                 let res = self.apply_volume(clamped, source.as_deref()).await;
                 self.updated_at = Utc::now();
@@ -692,9 +716,24 @@ impl BridgeActor {
                         info!(
                             idle_timeout_secs = settings.idle_timeout_secs,
                             wake_settle_ms = settings.wake_settle_ms,
+                            max_volume_percent = settings.max_volume_percent,
                             quiet_enabled = settings.quiet_hours.enabled,
                             "Updated runtime settings via Web-UI"
                         );
+                        if let Some(current_vol) = self.volume_percent {
+                            let max_vol = self.effective_max_volume();
+                            if current_vol > max_vol {
+                                info!(
+                                    current_vol,
+                                    max_vol,
+                                    "Clamping active speaker volume to new max_volume_percent limit"
+                                );
+                                let _ = self.apply_volume(max_vol, None).await;
+                            } else {
+                                // Rescale logical slider in Music Assistant / Spotify Connect
+                                self.push_volume_to_ma(current_vol);
+                            }
+                        }
                         self.updated_at = Utc::now();
                         Ok(self.config.runtime_settings())
                     }
@@ -1085,11 +1124,7 @@ impl BridgeActor {
                         return;
                     }
                 }
-                let clamped = quiet_hours::clamp_volume(
-                    pct,
-                    &self.config.quiet_hours,
-                    self.quiet_hours_override,
-                );
+                let clamped = pct.min(self.effective_max_volume());
                 info!(
                     hardware_percent = pct,
                     applied_percent = clamped,
@@ -1107,10 +1142,24 @@ impl BridgeActor {
         }
     }
 
-    fn push_volume_to_ma(&mut self, percent: u8) {
+    fn effective_max_volume(&self) -> u8 {
+        let qh_max =
+            quiet_hours::effective_max_volume(&self.config.quiet_hours, self.quiet_hours_override);
+        self.config
+            .behavior
+            .max_volume_percent
+            .clamp(1, 100)
+            .min(qh_max)
+    }
+
+    fn push_volume_to_ma(&mut self, hw_percent: u8) {
         if self.config.music_assistant.enabled {
-            self.last_ma_push = Some((percent, Instant::now()));
-            crate::music_assistant::spawn_push_volume(&self.config.music_assistant, percent);
+            let logical_pct = quiet_hours::scale_hardware_to_logical(
+                hw_percent,
+                self.config.behavior.max_volume_percent,
+            );
+            self.last_ma_push = Some((logical_pct, Instant::now()));
+            crate::music_assistant::spawn_push_volume(&self.config.music_assistant, logical_pct);
         }
     }
 
@@ -1124,11 +1173,7 @@ impl BridgeActor {
         }
         match self.bluez.get_avrcp_volume().await {
             Ok(Some(hw_pct)) => {
-                let clamped = quiet_hours::clamp_volume(
-                    hw_pct,
-                    &self.config.quiet_hours,
-                    self.quiet_hours_override,
-                );
+                let clamped = hw_pct.min(self.effective_max_volume());
                 info!(
                     hardware_percent = hw_pct,
                     applied_percent = clamped,
@@ -1152,19 +1197,6 @@ impl BridgeActor {
     }
 
     async fn apply_volume(&mut self, clamped: u8, source: Option<&str>) -> Result<u8, String> {
-        if source == Some("airplay") {
-            if let Some((last_pct, ts)) = self.last_ma_push {
-                if ts.elapsed() < Duration::from_secs(3) && last_pct.abs_diff(clamped) <= 1 {
-                    debug!(
-                        clamped,
-                        last_pct,
-                        "Ignoring AirPlay volume echo triggered by Music Assistant sync"
-                    );
-                    return Ok(self.volume_percent.unwrap_or(clamped));
-                }
-            }
-        }
-
         self.volume_percent = Some(clamped);
 
         if self.config.behavior.hardware_volume_sync && !self.fallback_active {
@@ -1637,6 +1669,7 @@ mod tests {
                 prewarm_on_session_connect: true,
                 enforce_a2dp_profile: true,
                 default_volume_percent: Some(35),
+                max_volume_percent: 100,
                 hardware_volume_sync: true,
                 duck_volume_percent: 20,
                 tts_wake_padding_ms: 0,

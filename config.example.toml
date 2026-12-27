@@ -36,6 +36,9 @@ prewarm_on_session_connect = true
 enforce_a2dp_profile = true
 # Optionale Start-Lautstärke beim Verbinden in Prozent (nur relevant, wenn hardware_volume_sync = false)
 # default_volume_percent = 35
+# Maximale Hardware-Lautstärke der Soundbar (1..100%).
+# Spotify Connect / AirPlay zeigen weiterhin 0..100% an und skalieren linear in 0..max_volume_percent!
+max_volume_percent = 100
 # Liest und steuert die echte Hardware-Lautstärke der Soundbar per BlueZ AVRCP
 # (ohne sie beim Verbinden zu überschreiben; PipeWire bleibt auf 100% / 0 dB)
 hardware_volume_sync = true

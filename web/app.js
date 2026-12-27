@@ -220,6 +220,7 @@ async function loadSettings() {
     const s = await api("/api/v1/settings");
     $("set-idle").value = s.idle_timeout_secs;
     $("set-wake").value = s.wake_settle_ms;
+    $("set-max-vol").value = s.max_volume_percent ?? 100;
     $("set-def-vol").value = s.default_volume_percent ?? "";
     $("set-duck-vol").value = s.duck_volume_percent;
     $("set-tts-pad").value = s.tts_wake_padding_ms;
@@ -251,6 +252,7 @@ $("settings-form").onsubmit = async (e) => {
     prewarm_on_session_connect: $("set-prewarm").checked,
     enforce_a2dp_profile: $("set-a2dp").checked,
     default_volume_percent: defVolRaw === "" ? null : Number(defVolRaw),
+    max_volume_percent: Number($("set-max-vol").value) || 100,
     hardware_volume_sync: $("set-hw-vol").checked,
     duck_volume_percent: Number($("set-duck-vol").value),
     tts_wake_padding_ms: Number($("set-tts-pad").value),

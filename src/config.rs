@@ -173,6 +173,10 @@ pub struct BehaviorConfig {
     #[serde(default = "default_true")]
     pub enforce_a2dp_profile: bool,
     pub default_volume_percent: Option<u8>,
+    /// Global hardware volume ceiling (1..=100%). External clients like Spotify Connect / AirPlay
+    /// still show a full 0..100% slider, which is scaled linearly into 0..=max_volume_percent.
+    #[serde(default = "default_max_volume_percent")]
+    pub max_volume_percent: u8,
     /// When true, reads & writes the speaker's real AVRCP hardware volume (`MediaTransport1.Volume`)
     /// directly via BlueZ D-Bus without overwriting it on connect, keeping PipeWire at 100% unity gain.
     #[serde(default = "default_true")]
@@ -190,6 +194,7 @@ impl Default for BehaviorConfig {
             prewarm_on_session_connect: true,
             enforce_a2dp_profile: true,
             default_volume_percent: None,
+            max_volume_percent: default_max_volume_percent(),
             hardware_volume_sync: true,
             duck_volume_percent: default_duck_volume_percent(),
             tts_wake_padding_ms: default_tts_wake_padding_ms(),
@@ -349,6 +354,8 @@ pub struct RuntimeSettings {
     pub prewarm_on_session_connect: bool,
     pub enforce_a2dp_profile: bool,
     pub default_volume_percent: Option<u8>,
+    #[serde(default = "default_max_volume_percent")]
+    pub max_volume_percent: u8,
     #[serde(default = "default_true")]
     pub hardware_volume_sync: bool,
     pub duck_volume_percent: u8,
@@ -366,6 +373,12 @@ impl RuntimeSettings {
             if vol > 100 {
                 return Err(format!("default_volume_percent ({vol}) must be <= 100"));
             }
+        }
+        if self.max_volume_percent == 0 || self.max_volume_percent > 100 {
+            return Err(format!(
+                "max_volume_percent ({}) must be between 1 and 100",
+                self.max_volume_percent
+            ));
         }
         if self.duck_volume_percent > 100 {
             return Err(format!(
@@ -475,6 +488,9 @@ fn default_tts_endpoint() -> String {
 fn default_ma_url() -> String {
     "http://127.0.0.1:8095".to_string()
 }
+fn default_max_volume_percent() -> u8 {
+    100
+}
 fn default_true() -> bool {
     true
 }
@@ -565,6 +581,12 @@ impl Config {
                 )));
             }
         }
+        if self.behavior.max_volume_percent == 0 || self.behavior.max_volume_percent > 100 {
+            return Err(ConfigError::Validation(format!(
+                "behavior.max_volume_percent ({}) must be between 1 and 100",
+                self.behavior.max_volume_percent
+            )));
+        }
         if self.behavior.duck_volume_percent > 100 {
             return Err(ConfigError::Validation(format!(
                 "behavior.duck_volume_percent ({}) must be <= 100",
@@ -634,6 +656,7 @@ impl Config {
             prewarm_on_session_connect: self.behavior.prewarm_on_session_connect,
             enforce_a2dp_profile: self.behavior.enforce_a2dp_profile,
             default_volume_percent: self.behavior.default_volume_percent,
+            max_volume_percent: self.behavior.max_volume_percent,
             hardware_volume_sync: self.behavior.hardware_volume_sync,
             duck_volume_percent: self.behavior.duck_volume_percent,
             tts_wake_padding_ms: self.behavior.tts_wake_padding_ms,
@@ -649,6 +672,7 @@ impl Config {
         self.behavior.prewarm_on_session_connect = settings.prewarm_on_session_connect;
         self.behavior.enforce_a2dp_profile = settings.enforce_a2dp_profile;
         self.behavior.default_volume_percent = settings.default_volume_percent;
+        self.behavior.max_volume_percent = settings.max_volume_percent.clamp(1, 100);
         self.behavior.hardware_volume_sync = settings.hardware_volume_sync;
         self.behavior.duck_volume_percent = settings.duck_volume_percent;
         self.behavior.tts_wake_padding_ms = settings.tts_wake_padding_ms;
