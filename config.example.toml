@@ -28,8 +28,8 @@ wake_settle_ms = 2500
 
 [behavior]
 # Nach wie vielen Sekunden Inaktivität (Pause/Stop) die Bluetooth-Verbindung
-# wieder getrennt wird, um die Soundbar für TV/Handy freizugeben
-idle_timeout_secs = 300
+# wieder getrennt wird, um die Soundbar für TV/Handy/Standby freizugeben
+idle_timeout_secs = 60
 # Bereits beim Auswählen der Soundbar in Spotify (session_connected) verbinden
 prewarm_on_session_connect = true
 # Nach jedem Connect sicherstellen, dass das A2DP-Profil (statt HFP/Headset) aktiv ist
@@ -42,6 +42,10 @@ max_volume_percent = 100
 # Liest und steuert die echte Hardware-Lautstärke der Soundbar per BlueZ AVRCP
 # (ohne sie beim Verbinden zu überschreiben; PipeWire bleibt auf 100% / 0 dB)
 hardware_volume_sync = true
+# Anti-Standby Keep-Alive (Sekunden, 0 = aus): sendet nur bei aktiver Wiedergabe
+# ein unhörbares AVRCP-Signal, damit EU-ErP-Soundbars (z. B. Teufel 15-Min-Timer)
+# bei leiser Musik nicht automatisch trennen
+keepalive_interval_secs = 600
 # Lautstärke (Prozent), auf die laufende Musik während einer TTS-/Alert-Durchsage abgesenkt wird
 duck_volume_percent = 20
 # Stille-Vorlauf (Millisekunden) vor kurzen HTTP/TTS-Clips

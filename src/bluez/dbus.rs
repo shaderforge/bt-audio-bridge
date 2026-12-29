@@ -16,6 +16,9 @@ use super::{
 use crate::config::{bluez_device_path_for, is_valid_mac, Config};
 
 const AGENT_PATH: &str = "/org/btbridge/agent";
+/// Standard Bluetooth A2DP Audio Sink UUID (connecting only this profile avoids
+/// `a2dp-source` / `avctp` profile collisions on soundbars like Teufel CINEBAR).
+const A2DP_SINK_UUID: &str = "0000110b-0000-1000-8000-00805f9b34fb";
 
 /// Headless BlueZ Agent1 supporting both SSP "Just Works" and Legacy PIN ("0000") pairing
 /// (required by many soundbars such as Teufel CINEBAR models).
@@ -78,6 +81,7 @@ trait AgentManager1 {
 #[zbus::proxy(interface = "org.bluez.Device1", default_service = "org.bluez")]
 trait Device1 {
     fn connect(&self) -> zbus::Result<()>;
+    fn connect_profile(&self, uuid: &str) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     fn pair(&self) -> zbus::Result<()>;
 
@@ -378,14 +382,25 @@ impl BluezController for DbusBluezController {
             return Ok(());
         }
 
-        info!(path = %path, "Calling BlueZ Device1.Connect()");
+        info!(path = %path, uuid = A2DP_SINK_UUID, "Calling BlueZ Device1.ConnectProfile(A2DP_SINK)");
         let timeout_secs = self.connect_timeout.as_secs();
-        tokio::time::timeout(self.connect_timeout, proxy.connect())
+        match tokio::time::timeout(self.connect_timeout, proxy.connect_profile(A2DP_SINK_UUID))
             .await
             .map_err(|_| BluezError::Timeout(timeout_secs))?
-            .map_err(|e| BluezError::Dbus(e.to_string()))?;
-
-        Ok(())
+        {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                debug!(
+                    path = %path,
+                    "ConnectProfile(A2DP_SINK) returned '{err}'; falling back to Device1.Connect()"
+                );
+                tokio::time::timeout(self.connect_timeout, proxy.connect())
+                    .await
+                    .map_err(|_| BluezError::Timeout(timeout_secs))?
+                    .map_err(|e| BluezError::Dbus(e.to_string()))?;
+                Ok(())
+            }
+        }
     }
 
     async fn disconnect(&self) -> Result<(), BluezError> {
@@ -492,6 +507,44 @@ impl BluezController for DbusBluezController {
             .await
             .map_err(|e| BluezError::Dbus(e.to_string()))?;
         debug!(percent, raw, path = %transport_path, "Updated BlueZ AVRCP hardware volume");
+        Ok(true)
+    }
+
+    async fn send_avrcp_keepalive(&self) -> Result<bool, BluezError> {
+        let (_mac, path) = match self.current_target_path().await {
+            Ok(v) => v,
+            Err(BluezError::NotConfigured) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let Some((transport_path, Some(cur_raw))) =
+            self.find_media_transport_path(path.as_str()).await?
+        else {
+            return Ok(false);
+        };
+        let proxy = MediaTransport1Proxy::builder(&self.conn)
+            .path(transport_path.as_ref())
+            .map_err(|e| BluezError::Dbus(e.to_string()))?
+            .build()
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+        // BlueZ skips transmitting AVRCP SetAbsoluteVolume if new == old, so nudge by 1/127
+        // (< 0.2 dB, imperceptible) for 150ms and immediately restore the exact original value.
+        let nudged = if cur_raw < 127 {
+            cur_raw + 1
+        } else {
+            cur_raw.saturating_sub(1)
+        };
+        proxy
+            .set_volume(nudged)
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        proxy
+            .set_volume(cur_raw)
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+        debug!(cur_raw, path = %transport_path, "Sent AVRCP anti-standby keep-alive");
         Ok(true)
     }
 

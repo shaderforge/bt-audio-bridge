@@ -181,6 +181,10 @@ pub struct BehaviorConfig {
     /// directly via BlueZ D-Bus without overwriting it on connect, keeping PipeWire at 100% unity gain.
     #[serde(default = "default_true")]
     pub hardware_volume_sync: bool,
+    /// Interval in seconds (0 = disabled) to send an imperceptible AVRCP keep-alive while audio
+    /// is actively playing, preventing EU-ErP 15-minute auto-standby drops at low volume.
+    #[serde(default = "default_keepalive_interval_secs")]
+    pub keepalive_interval_secs: u64,
     #[serde(default = "default_duck_volume_percent")]
     pub duck_volume_percent: u8,
     #[serde(default = "default_tts_wake_padding_ms")]
@@ -196,6 +200,7 @@ impl Default for BehaviorConfig {
             default_volume_percent: None,
             max_volume_percent: default_max_volume_percent(),
             hardware_volume_sync: true,
+            keepalive_interval_secs: default_keepalive_interval_secs(),
             duck_volume_percent: default_duck_volume_percent(),
             tts_wake_padding_ms: default_tts_wake_padding_ms(),
         }
@@ -422,7 +427,10 @@ fn default_wake_webhook_delay_ms() -> u64 {
     3000
 }
 fn default_idle_timeout_secs() -> u64 {
-    300
+    60
+}
+fn default_keepalive_interval_secs() -> u64 {
+    600
 }
 fn default_duck_volume_percent() -> u8 {
     20

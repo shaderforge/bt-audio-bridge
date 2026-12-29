@@ -83,6 +83,13 @@ pub trait BluezController: Send + Sync {
         Ok(false)
     }
 
+    /// Sends a tiny, imperceptible AVRCP `MediaTransport1.Volume` nudge (`±1/127` for 150ms, then restored)
+    /// to reset soundbar EU-ErP auto-standby timers (e.g. Teufel 15-min inactivity timeout at low volume).
+    /// Returns `Ok(true)` if the keep-alive was transmitted over AVRCP.
+    async fn send_avrcp_keepalive(&self) -> Result<bool, BluezError> {
+        Ok(false)
+    }
+
     /// Enables or disables Bluetooth discovery on the configured adapter.
     async fn set_discovery(&self, enabled: bool) -> Result<(), BluezError>;
     /// Lists all Bluetooth devices currently known to BlueZ on the configured adapter.

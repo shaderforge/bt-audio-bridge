@@ -368,6 +368,7 @@ pub fn spawn_bridge_actor(
         idle_deadline: None,
         idle_target: None,
         backoff_deadline: None,
+        keepalive_deadline: None,
         last_avrcp_write: None,
         last_ma_push: None,
         updated_at: Utc::now(),
@@ -404,6 +405,7 @@ struct BridgeActor {
     idle_deadline: Option<Pin<Box<Sleep>>>,
     idle_target: Option<Instant>,
     backoff_deadline: Option<Pin<Box<Sleep>>>,
+    keepalive_deadline: Option<Pin<Box<Sleep>>>,
     last_avrcp_write: Option<(u8, Instant)>,
     last_ma_push: Option<(u8, Instant)>,
     updated_at: DateTime<Utc>,
@@ -457,6 +459,14 @@ impl BridgeActor {
                     self.backoff_deadline = None;
                     self.handle_backoff_timeout().await;
                 }
+                () = async {
+                    if let Some(sleep) = &mut self.keepalive_deadline {
+                        sleep.as_mut().await;
+                    }
+                }, if self.keepalive_deadline.is_some() => {
+                    self.keepalive_deadline = None;
+                    self.handle_keepalive_tick().await;
+                }
                 else => break,
             }
         }
@@ -469,7 +479,43 @@ impl BridgeActor {
             info!(from = ?self.state, to = ?next, "Bridge state transition");
             self.state = next;
             self.updated_at = Utc::now();
+            if next == BridgeState::Connected {
+                self.schedule_keepalive_timer();
+            } else {
+                self.keepalive_deadline = None;
+            }
         }
+    }
+
+    fn schedule_keepalive_timer(&mut self) {
+        let secs = self.config.behavior.keepalive_interval_secs;
+        if secs == 0 || !self.config.behavior.hardware_volume_sync || self.fallback_active {
+            self.keepalive_deadline = None;
+            return;
+        }
+        let target = Instant::now() + Duration::from_secs(secs);
+        self.keepalive_deadline = Some(Box::pin(tokio::time::sleep_until(target)));
+    }
+
+    async fn handle_keepalive_tick(&mut self) {
+        if self.state != BridgeState::Connected
+            || self.active_sources.is_empty()
+            || self.fallback_active
+        {
+            return;
+        }
+        if let Some(cur) = self.volume_percent {
+            self.last_avrcp_write = Some((cur, Instant::now()));
+        }
+        let bluez = Arc::clone(&self.bluez);
+        tokio::spawn(async move {
+            match bluez.send_avrcp_keepalive().await {
+                Ok(true) => info!("Sent AVRCP anti-standby keep-alive during active playback"),
+                Ok(false) => debug!("AVRCP keep-alive skipped (no active MediaTransport1 volume)"),
+                Err(err) => debug!("AVRCP keep-alive failed: {err}"),
+            }
+        });
+        self.schedule_keepalive_timer();
     }
 
     async fn build_snapshot(&self) -> StatusSnapshot {
@@ -1671,6 +1717,7 @@ mod tests {
                 default_volume_percent: Some(35),
                 max_volume_percent: 100,
                 hardware_volume_sync: true,
+                keepalive_interval_secs: 600,
                 duck_volume_percent: 20,
                 tts_wake_padding_ms: 0,
             },
