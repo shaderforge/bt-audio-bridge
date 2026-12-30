@@ -84,10 +84,17 @@ pub trait BluezController: Send + Sync {
     }
 
     /// Sends a tiny, imperceptible AVRCP `MediaTransport1.Volume` nudge (`±1/127` for 150ms, then restored)
-    /// to reset soundbar EU-ErP auto-standby timers (e.g. Teufel 15-min inactivity timeout at low volume).
-    /// Returns `Ok(true)` if the keep-alive was transmitted over AVRCP.
+    /// when `behavior.keepalive_interval_secs > 0`.
     async fn send_avrcp_keepalive(&self) -> Result<bool, BluezError> {
         Ok(false)
+    }
+
+    /// Updates the AVRCP `PlaybackStatus` (`"Playing"` / `"Stopped"`) reported to the connected
+    /// Bluetooth speaker via BlueZ `org.bluez.Media1.RegisterPlayer` (`org.mpris.MediaPlayer2.Player`).
+    /// Reporting `"Playing"` during active audio prevents EU-ErP soundbars from triggering their
+    /// 15-minute idle auto-disconnect timer while music is streaming.
+    async fn set_avrcp_playback_status(&self, _playing: bool) -> Result<(), BluezError> {
+        Ok(())
     }
 
     /// Enables or disables Bluetooth discovery on the configured adapter.

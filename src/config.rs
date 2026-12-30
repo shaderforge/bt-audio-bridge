@@ -430,7 +430,7 @@ fn default_idle_timeout_secs() -> u64 {
     60
 }
 fn default_keepalive_interval_secs() -> u64 {
-    600
+    0
 }
 fn default_duck_volume_percent() -> u8 {
     20

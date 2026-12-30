@@ -371,6 +371,7 @@ pub fn spawn_bridge_actor(
         keepalive_deadline: None,
         last_avrcp_write: None,
         last_ma_push: None,
+        last_avrcp_playing: false,
         updated_at: Utc::now(),
     };
 
@@ -408,6 +409,7 @@ struct BridgeActor {
     keepalive_deadline: Option<Pin<Box<Sleep>>>,
     last_avrcp_write: Option<(u8, Instant)>,
     last_ma_push: Option<(u8, Instant)>,
+    last_avrcp_playing: bool,
     updated_at: DateTime<Utc>,
 }
 
@@ -484,7 +486,24 @@ impl BridgeActor {
             } else {
                 self.keepalive_deadline = None;
             }
+            self.sync_avrcp_playback_status();
         }
+    }
+
+    fn sync_avrcp_playback_status(&mut self) {
+        let playing = !self.active_sources.is_empty()
+            && matches!(self.state, BridgeState::Connecting | BridgeState::Connected)
+            && !self.fallback_active;
+        if playing == self.last_avrcp_playing {
+            return;
+        }
+        self.last_avrcp_playing = playing;
+        let bluez = Arc::clone(&self.bluez);
+        tokio::spawn(async move {
+            if let Err(err) = bluez.set_avrcp_playback_status(playing).await {
+                debug!(playing, "Failed to update BlueZ AVRCP PlaybackStatus: {err}");
+            }
+        });
     }
 
     fn schedule_keepalive_timer(&mut self) {
@@ -1108,6 +1127,7 @@ impl BridgeActor {
                 _ => {}
             }
         }
+        self.sync_avrcp_playback_status();
     }
 
     async fn handle_bluez_event(&mut self, ev: BluezConnectionEvent) {

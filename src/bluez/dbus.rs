@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -6,7 +7,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zbus::fdo::ObjectManagerProxy;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream};
 
 use super::{
@@ -16,6 +17,7 @@ use super::{
 use crate::config::{bluez_device_path_for, is_valid_mac, Config};
 
 const AGENT_PATH: &str = "/org/btbridge/agent";
+const PLAYER_PATH: &str = "/org/btbridge/player";
 /// Standard Bluetooth A2DP Audio Sink UUID (connecting only this profile avoids
 /// `a2dp-source` / `avctp` profile collisions on soundbars like Teufel CINEBAR).
 const A2DP_SINK_UUID: &str = "0000110b-0000-1000-8000-00805f9b34fb";
@@ -125,6 +127,117 @@ trait MediaTransport1 {
     fn set_volume(&self, value: u16) -> zbus::Result<()>;
 }
 
+#[zbus::proxy(interface = "org.bluez.Media1", default_service = "org.bluez")]
+trait Media1 {
+    fn register_player(
+        &self,
+        player: &ObjectPath<'_>,
+        properties: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+}
+
+/// Virtual MPRIS2 player registered with BlueZ `org.bluez.Media1.RegisterPlayer`.
+///
+/// BlueZ reads `PlaybackStatus` from this object to answer AVRCP
+/// `RegisterNotification(EVENT_PLAYBACK_STATUS_CHANGED)` queries from Bluetooth
+/// soundbars. Without a registered player, BlueZ always reports `PlayStatus: STOPPED`,
+/// which causes EU-ErP soundbars (e.g. Teufel CINEBAR) to drop the Bluetooth link
+/// after exactly 15 minutes even while A2DP audio is actively streaming.
+struct MprisPlayer {
+    playback_status: String,
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2.Player")]
+impl MprisPlayer {
+    fn play(&self) {
+        debug!("BlueZ AVRCP Play passthrough received");
+    }
+
+    fn pause(&self) {
+        debug!("BlueZ AVRCP Pause passthrough received");
+    }
+
+    fn play_pause(&self) {
+        debug!("BlueZ AVRCP PlayPause passthrough received");
+    }
+
+    fn stop(&self) {
+        debug!("BlueZ AVRCP Stop passthrough received");
+    }
+
+    fn next(&self) {
+        debug!("BlueZ AVRCP Next passthrough received");
+    }
+
+    fn previous(&self) {
+        debug!("BlueZ AVRCP Previous passthrough received");
+    }
+
+    #[zbus(property)]
+    fn playback_status(&self) -> &str {
+        &self.playback_status
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> &str {
+        "None"
+    }
+
+    #[zbus(property)]
+    fn rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn metadata(&self) -> HashMap<String, OwnedValue> {
+        let mut map = HashMap::new();
+        if let Ok(val) = OwnedValue::try_from(Value::from("BT Audio Bridge")) {
+            map.insert("xesam:title".to_string(), val);
+        }
+        map
+    }
+
+    #[zbus(property)]
+    fn position(&self) -> i64 {
+        0
+    }
+
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn can_control(&self) -> bool {
+        true
+    }
+}
+
 struct TargetDevice {
     mac: String,
     path: OwnedObjectPath,
@@ -154,6 +267,12 @@ impl DbusBluezController {
         let raw_adapter = config.bluez_adapter_path();
         let adapter_path = OwnedObjectPath::try_from(raw_adapter.clone())
             .map_err(|_| BluezError::DeviceNotFound(raw_adapter))?;
+
+        // Register virtual MPRIS2 player with BlueZ Media1 so AVRCP reports PlayStatus=PLAYING
+        // during active playback instead of always answering STOPPED.
+        if let Err(err) = register_mpris_player(&conn, &adapter_path).await {
+            warn!("Could not register BlueZ AVRCP MPRIS player (speakers may see PlayStatus=STOPPED): {err}");
+        }
 
         let initial_target = if let Some(mac) = &config.bluetooth.device_mac {
             let raw_path = bluez_device_path_for(&config.bluetooth.adapter, mac);
@@ -548,6 +667,28 @@ impl BluezController for DbusBluezController {
         Ok(true)
     }
 
+    async fn set_avrcp_playback_status(&self, playing: bool) -> Result<(), BluezError> {
+        let next_status = if playing { "Playing" } else { "Stopped" };
+        let iface_ref = self
+            .conn
+            .object_server()
+            .interface::<_, MprisPlayer>(PLAYER_PATH)
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+        let mut player = iface_ref.get_mut().await;
+        if player.playback_status == next_status {
+            return Ok(());
+        }
+        player.playback_status = next_status.to_string();
+        player
+            .playback_status_changed(iface_ref.signal_emitter())
+            .await
+            .map_err(|e| BluezError::Dbus(e.to_string()))?;
+        info!(status = next_status, "Updated BlueZ AVRCP PlaybackStatus");
+        Ok(())
+    }
+
     async fn set_discovery(&self, enabled: bool) -> Result<(), BluezError> {
         let adapter = self.adapter_proxy().await?;
         let currently_discovering = adapter.discovering().await.unwrap_or(false);
@@ -736,5 +877,53 @@ async fn register_pairing_agent(conn: &Connection) -> Result<(), BluezError> {
         .map_err(|e| BluezError::Dbus(e.to_string()))?;
 
     info!(path = AGENT_PATH, "Registered headless BlueZ NoInputNoOutput pairing agent");
+    Ok(())
+}
+
+async fn register_mpris_player(
+    conn: &Connection,
+    adapter_path: &OwnedObjectPath,
+) -> Result<(), BluezError> {
+    let player_path = ObjectPath::try_from(PLAYER_PATH)
+        .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+    conn.object_server()
+        .at(
+            player_path.clone(),
+            MprisPlayer {
+                playback_status: "Stopped".to_string(),
+            },
+        )
+        .await
+        .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+    let media = Media1Proxy::builder(conn)
+        .path(adapter_path.as_ref())
+        .map_err(|e| BluezError::Dbus(e.to_string()))?
+        .build()
+        .await
+        .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+    let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+    props.insert("PlaybackStatus", Value::from("Stopped"));
+    props.insert("LoopStatus", Value::from("None"));
+    props.insert("Shuffle", Value::from(false));
+    props.insert("Position", Value::from(0i64));
+    props.insert("CanPlay", Value::from(true));
+    props.insert("CanPause", Value::from(true));
+    props.insert("CanGoNext", Value::from(false));
+    props.insert("CanGoPrevious", Value::from(false));
+    props.insert("CanControl", Value::from(true));
+
+    media
+        .register_player(&player_path, props)
+        .await
+        .map_err(|e| BluezError::Dbus(e.to_string()))?;
+
+    info!(
+        path = PLAYER_PATH,
+        adapter = %adapter_path,
+        "Registered virtual MPRIS2 player with BlueZ Media1 for AVRCP PlaybackStatus"
+    );
     Ok(())
 }
