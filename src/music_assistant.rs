@@ -29,19 +29,66 @@ pub fn spawn_push_volume(cfg: &MusicAssistantConfig, percent: u8) {
     });
 }
 
+/// Pauses the linked Music Assistant player (`players/cmd/pause`) when the Bluetooth speaker
+/// disconnects on its own (e.g., automatic switch to TV/HDMI-ARC or remote power-off) so
+/// Spotify Connect doesn't keep streaming silently into an unattached sink.
+pub fn spawn_pause_player(cfg: &MusicAssistantConfig) {
+    if !cfg.enabled || cfg.url.trim().is_empty() || cfg.player_id.trim().is_empty() {
+        return;
+    }
+
+    let endpoint = format!("{}/api", cfg.url.trim_end_matches('/'));
+    let player_id = cfg.player_id.clone();
+    let token = cfg.token.clone();
+
+    tokio::spawn(async move {
+        if let Err(err) = send_command(
+            &endpoint,
+            token.as_deref(),
+            &build_pause_command_payload(&player_id),
+        )
+        .await
+        {
+            warn!(
+                player_id = %player_id,
+                "Failed to pause Music Assistant player after speaker disconnect: {err}"
+            );
+        } else {
+            debug!(
+                player_id = %player_id,
+                "Paused Music Assistant player after speaker disconnect"
+            );
+        }
+    });
+}
+
 async fn push_volume(
     endpoint: &str,
     token: Option<&str>,
     player_id: &str,
     volume_level: u8,
 ) -> Result<(), String> {
+    let payload = build_volume_command_payload(player_id, volume_level);
+    send_command(endpoint, token, &payload).await?;
+    debug!(
+        player_id,
+        volume_level,
+        "Synced speaker hardware volume to Music Assistant"
+    );
+    Ok(())
+}
+
+async fn send_command(
+    endpoint: &str,
+    token: Option<&str>,
+    payload: &serde_json::Value,
+) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
         .build()
         .map_err(|e| format!("http client error: {e}"))?;
 
-    let payload = build_volume_command_payload(player_id, volume_level);
-    let mut req = client.post(endpoint).json(&payload);
+    let mut req = client.post(endpoint).json(payload);
     if let Some(tok) = token {
         let trimmed = tok.trim();
         if !trimmed.is_empty() {
@@ -71,11 +118,6 @@ async fn push_volume(
         }
     }
 
-    debug!(
-        player_id,
-        volume_level,
-        "Synced speaker hardware volume to Music Assistant"
-    );
     Ok(())
 }
 
@@ -85,6 +127,15 @@ pub fn build_volume_command_payload(player_id: &str, volume_level: u8) -> serde_
         "args": {
             "player_id": player_id,
             "volume_level": volume_level.min(100),
+        }
+    })
+}
+
+pub fn build_pause_command_payload(player_id: &str) -> serde_json::Value {
+    json!({
+        "command": "players/cmd/pause",
+        "args": {
+            "player_id": player_id,
         }
     })
 }
@@ -105,5 +156,12 @@ mod tests {
     fn clamps_volume_above_100() {
         let payload = build_volume_command_payload("player1", 150);
         assert_eq!(payload["args"]["volume_level"], 100);
+    }
+
+    #[test]
+    fn builds_valid_ma_pause_command() {
+        let payload = build_pause_command_payload("player1");
+        assert_eq!(payload["command"], "players/cmd/pause");
+        assert_eq!(payload["args"]["player_id"], "player1");
     }
 }

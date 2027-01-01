@@ -185,6 +185,11 @@ pub struct BehaviorConfig {
     /// is actively playing, preventing EU-ErP 15-minute auto-standby drops at low volume.
     #[serde(default = "default_keepalive_interval_secs")]
     pub keepalive_interval_secs: u64,
+    /// When false (default), if the speaker itself disconnects Bluetooth during playback (e.g.
+    /// automatic switch to TV/HDMI-ARC or remote power-off), the bridge respects the disconnect
+    /// and pauses Music Assistant instead of hijacking the speaker back 2 seconds later.
+    #[serde(default)]
+    pub auto_reconnect_on_disconnect: bool,
     #[serde(default = "default_duck_volume_percent")]
     pub duck_volume_percent: u8,
     #[serde(default = "default_tts_wake_padding_ms")]
@@ -201,6 +206,7 @@ impl Default for BehaviorConfig {
             max_volume_percent: default_max_volume_percent(),
             hardware_volume_sync: true,
             keepalive_interval_secs: default_keepalive_interval_secs(),
+            auto_reconnect_on_disconnect: false,
             duck_volume_percent: default_duck_volume_percent(),
             tts_wake_padding_ms: default_tts_wake_padding_ms(),
         }
@@ -427,7 +433,7 @@ fn default_wake_webhook_delay_ms() -> u64 {
     3000
 }
 fn default_idle_timeout_secs() -> u64 {
-    60
+    10
 }
 fn default_keepalive_interval_secs() -> u64 {
     0
